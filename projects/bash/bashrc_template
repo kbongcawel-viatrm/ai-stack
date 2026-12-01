@@ -528,17 +528,9 @@ getaitools(){
   # 1. Devin CLI
   if [[ "$force_update" == "true" ]] || ! command -v devin >/dev/null 2>&1; then
     _terminal_msg normal "Installing/updating Devin CLI..."
-    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://cli.devin.ai/install.sh | bash' || return $?
+    run_with_loader "Running" bash -eo pipefail -c 'npm install -g devin' || return $?
   else
     _terminal_msg success "Devin CLI is already installed."
-  fi
-
-  # 2. Mistral Vibe CLI (automatically runs `uv tool upgrade` if already installed)
-  if [[ "$force_update" == "true" ]] || ! command -v vibe >/dev/null 2>&1; then
-    _terminal_msg normal "Installing/updating Mistral Vibe CLI..."
-    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://mistral.ai | bash' || return $?
-  else
-    _terminal_msg success "Mistral Vibe CLI is already installed."
   fi
 
   # 3. Herdr App & Core (reinstalls/updates herdr-app)
