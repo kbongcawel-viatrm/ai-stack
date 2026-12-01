@@ -222,40 +222,36 @@ getpath() {
     fi
 }
 
-# Get all virtual instances
-getvirtall() {
-    virsh -c qemu:///system list --all
-}
-
 # download nvm node and npm
 getnvm(){
-givemespace
-_terminal_msg normal '🚀 Downloading latest NVM.'
-run_with_loader "Running" bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash' || return $?
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-run_with_loader "Running" nvm install --lts || return $?
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
-givemespace
-_terminal_msg success '🚀 Finished downloading'
-givemespace
-_terminal_msg normal '📦 Rebuilding workspace.'
-run_with_loader "Running" npm rebuild || return $?
-_terminal_msg success '🚀 Finished rebuilding'
-givemespace
-_terminal_msg normal  '⚙️  Fetching versions...'
-givemespace
-_terminal_msg normal 🟢'nvm:'$(nvm -v)
-_terminal_msg normal 🟢'node:'$(node -v)
-_terminal_msg normal 🟢'npm:'$(npm -v)
-givemespace
-}
+  _terminal_msg normal '🚀 Downloading latest NVM.'
 
-# empowered
-whoseyourdaddy() {
-    run0 --empower && _terminal_msg warning "With great power comes with great responsibility"
+  local latest_tag
+  latest_tag=$(curl -fsSL https://github.com | grep -Po '"tag_name": "\K.*?(?=")') || return $?
+
+  run_with_loader "Running" bash -o pipefail -c "curl -fsSL \"https://githubusercontent.com{latest_tag}/install.sh\" | bash" || return $?
+
+  export NVM_DIR="${XDG_CONFIG_HOME:-$HOME}/.nvm"
+  [ -d "$HOME/.nvm" ] && export NVM_DIR="$HOME/.nvm"
+  [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+  [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+
+  run_with_loader "Running" nvm install --lts || return $?
+
+  givemespace
+  _terminal_msg success '🚀 Finished downloading'
+  givemespace
+  _terminal_msg normal '📦 Rebuilding workspace.'
+  run_with_loader "Running" npm rebuild || return $?
+  _terminal_msg success '🚀 Finished rebuilding'
+  givemespace
+  _terminal_msg normal '   Fetching versions...'
+  givemespace
+  _terminal_msg normal "🟢 nvm: $(nvm -v)"
+  _terminal_msg normal "🟢 node: $(node -v)"
+  _terminal_msg normal "🟢 npm: $(npm -v)"
+  givemespace
+
 }
 
 workspaceconfigcheck() {
@@ -483,68 +479,53 @@ workspacesync() {
 
 # install AI assistants
 getaitools(){
-    export NVM_DIR="$HOME/.nvm"
-    [[ ! -s "$NVM_DIR/nvm.sh" ]] || . "$NVM_DIR/nvm.sh"
-    [[ ! -s "$NVM_DIR/bash_completion" ]] || . "$NVM_DIR/bash_completion"
+  local force_update=false
+  [[ "${1:-}" == "--update" || "${1:-}" == "-u" ]] && force_update=true
 
-    case ":$PATH:" in
-        *":$HOME/.local/bin:"*) ;;
-        *) export PATH="$HOME/.local/bin:$PATH" ;;
-    esac
+  local local_bin="$HOME/.local/bin"
+  export PATH="$local_bin:$PATH"
 
-    if ! command -v nvm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-        _terminal_msg normal "Installing nvm, Node.js, and npm..."
-        run_with_loader "Running" workspacenode || return $?
-        [[ ! -s "$NVM_DIR/nvm.sh" ]] || . "$NVM_DIR/nvm.sh"
-        [[ ! -s "$NVM_DIR/bash_completion" ]] || . "$NVM_DIR/bash_completion"
-    else
-        _terminal_msg success " nvm, node, and npm are already installed."
-    fi
+  # 1. Devin CLI
+  if [[ "$force_update" == "true" ]] || ! command -v devin >/dev/null 2>&1; then
+    _terminal_msg normal "Installing/updating Devin CLI..."
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://devin.ai | bash' || return $?
+  else
+    _terminal_msg success "Devin CLI is already installed."
+  fi
 
-    if ! command -v cline >/dev/null 2>&1; then
-        _terminal_msg normal "Installing Cline CLI..."
-        run_with_loader "Running" npm install -g cline --no-progress || return $?
-    else
-        _terminal_msg success " Cline CLI is already installed."
-    fi
+  # 2. Mistral Vibe CLI (automatically runs `uv tool upgrade` if already installed)
+  if [[ "$force_update" == "true" ]] || ! command -v vibe >/dev/null 2>&1; then
+    _terminal_msg normal "Installing/updating Mistral Vibe CLI..."
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://mistral.ai | bash' || return $?
+  else
+    _terminal_msg success "Mistral Vibe CLI is already installed."
+  fi
 
-    if ! command -v devin >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/devin" ]]; then
-        _terminal_msg normal "Installing Devin CLI..."
-        run_with_loader "Running" bash -c 'curl -fsSL https://devin.ai | bash' || return $?
-    else
-        _terminal_msg success " Devin CLI is already installed."
-    fi
+  # 3. Herdr App & Core (reinstalls/updates herdr-app)
+  if [[ "$force_update" == "true" ]] || ! command -v herdr-app >/dev/null 2>&1; then
+    _terminal_msg normal "Installing/updating Herdr..."
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://herdr.dev | sh' || return $?
+  else
+    _terminal_msg success "Herdr is already installed."
+  fi
 
-    if ! command -v mistral >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/mistral" ]]; then
-        _terminal_msg normal "Installing Mistral CLI..."
-        run_with_loader "Running" bash -c 'curl -fsSL https://mistral.ai/vibe/install.sh | bash && uv tool install mistral-vibe' || return $?
-    else
-        _terminal_msg success " Mistral CLI is already installed."
-    fi
+  # 4. Codex CLI (updates symlink and prunes old versions)
+  if [[ "$force_update" == "true" ]] || ! command -v codex >/dev/null 2>&1; then
+    _terminal_msg normal "Installing/updating Codex CLI..."
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://chatgpt.com | CODEX_NON_INTERACTIVE=1 sh' || return $?
+  else
+    _terminal_msg success "Codex CLI is already installed."
+  fi
 
-    if ! command -v herdr-app >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/herdr-app" ]]; then
-        _terminal_msg normal "Installing Herdr CLI..."
-        run_with_loader "Running" bash -c 'curl -fsSL https://releases.herdr.dev/app/install.sh | sh' || return $?
-    else
-        _terminal_msg success " Herdr app is already installed."
-    fi
-    
-    if ! command -v codex >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/codex" ]]; then
-        _terminal_msg normal "Installing Codex CLI..."
-        run_with_loader "Running" bash -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' || return $?
-    else
-        _terminal_msg success " Codex CLI is already installed."
-    fi
-    
-    if ! command -v kiro >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/kiro" ]]; then
-        _terminal_msg normal "Installing Kiro CLI..."
-        run_with_loader "Running" bash -c 'curl -fsSL https://cli.kiro.dev/install | bash' || return $?
-    else
-        _terminal_msg success " Kiro CLI is already installed."
-    fi
+  # 5. Kiro CLI (--force skips the overwrite confirmation prompt)
+  if [[ "$force_update" == "true" ]] || ! command -v kiro-cli >/dev/null 2>&1; then
+    _terminal_msg normal "Installing/updating Kiro CLI..."
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://kiro.dev | bash -s -- --force' || return $?
+  else
+    _terminal_msg success "Kiro CLI is already installed."
+  fi
 
-
-    _terminal_msg success " Workspace AI setup complete. 🧠"
+  _terminal_msg success "Workspace AI setup complete. 🧠"
 }
 
 
