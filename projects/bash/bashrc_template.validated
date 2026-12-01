@@ -4552,10 +4552,14 @@ bashconfigci() {
 
 bashconfigupdate() {
     local REPO="$HOME/workspace/ai-stack"
-    local TARGET="projects/bash/bashrc_template"
+    local TARGET_DIR="projects/bash"
+    local TARGET="$TARGET_DIR/bashrc_template"
     local LIVE="$HOME/.bashrc"
     local BACKUP="$HOME/.bashrc.bak"
+    local STASH_BEFORE=""
+    local STASH_AFTER=""
     local STASH_CREATED=0
+    local LOCAL_CHANGES=""
 
     _terminal_msg normal "Starting Bash configuration update."
 
@@ -4585,9 +4589,14 @@ bashconfigupdate() {
 
     _terminal_msg success "New Bash functions loaded into current terminal."
 
-    # 3. Check for local template changes
-    if ! git -C "$REPO" diff --quiet HEAD -- "$TARGET"; then
-        _terminal_msg normal "Local configuration changes detected."
+    # 3. Check for changes under projects/bash/
+    LOCAL_CHANGES="$(git -C "$REPO" status --porcelain -- "$TARGET_DIR")" || {
+        _terminal_msg error "Unable to inspect Git working tree."
+        return 1
+    }
+
+    if [[ -n "$LOCAL_CHANGES" ]]; then
+        _terminal_msg normal "Local changes detected under ${TARGET_DIR}/."
 
         # Connect workspace
         if ! workspaceconnect github-automation; then
@@ -4595,70 +4604,81 @@ bashconfigupdate() {
             return 1
         fi
 
-        # Preserve local changes before synchronization
-        if ! git -C "$REPO" stash push -m "bashconfigupdate temporary stash" -- "$TARGET"; then
-            _terminal_msg error "Failed to preserve local changes."
+        # Preserve changes under projects/bash/ only
+        STASH_BEFORE="$(git -C "$REPO" rev-parse -q --verify refs/stash 2>/dev/null || true)"
+
+        if ! git -C "$REPO" stash push --include-untracked \
+            -m "bashconfigupdate temporary stash" -- "$TARGET_DIR"; then
+            _terminal_msg error "Failed to preserve local Bash project changes."
             return 1
         fi
 
-        STASH_CREATED=1
+        STASH_AFTER="$(git -C "$REPO" rev-parse -q --verify refs/stash 2>/dev/null || true)"
+
+        if [[ -n "$STASH_AFTER" && "$STASH_AFTER" != "$STASH_BEFORE" ]]; then
+            STASH_CREATED=1
+        fi
 
         # Pull latest changes using fast-forward only
         _terminal_msg normal "Synchronizing with remote repository."
 
         if ! git -C "$REPO" pull --ff-only origin main; then
-            _terminal_msg error "Git synchronization failed. Local changes remain stashed."
+            _terminal_msg error "Git synchronization failed. Check the preserved stash before continuing."
             return 1
         fi
 
         # Restore local modifications
-        _terminal_msg normal "Restoring local configuration changes."
+        if (( STASH_CREATED )); then
+            _terminal_msg normal "Restoring local Bash project changes."
 
-        if ! git -C "$REPO" stash pop; then
-            _terminal_msg error "Stash restoration failed. Resolve conflicts manually."
-            return 1
+            if ! git -C "$REPO" stash pop; then
+                _terminal_msg error "Stash restoration failed. Resolve conflicts manually."
+                return 1
+            fi
+
+            STASH_CREATED=0
         fi
-
-        STASH_CREATED=0
     else
-        _terminal_msg normal "No local template modifications detected."
+        _terminal_msg normal "No local changes detected under ${TARGET_DIR}/."
     fi
 
-    # 4. Validate Bash syntax
-    _terminal_msg normal "Validate syntax."
+    # 4. Validate Bash syntax after synchronization
+    _terminal_msg normal "Validating synchronized template syntax."
 
     if ! bash -n "$REPO/$TARGET"; then
-        _terminal_msg error "Syntax failed."
+        _terminal_msg error "Syntax validation failed."
         return 1
     fi
 
-    _terminal_msg success "Syntax valid."
+    _terminal_msg success "Syntax validation passed."
 
-    # 5. Stage configuration changes
-    _terminal_msg normal "Stage Bash configuration changes."
+    # 5. Stage changes under projects/bash/ only
+    _terminal_msg normal "Staging changes under ${TARGET_DIR}/."
 
-    if ! git -C "$REPO" add -- "$TARGET"; then
-        _terminal_msg error "Failed to stage configuration."
+    if ! git -C "$REPO" add -A -- "$TARGET_DIR"; then
+        _terminal_msg error "Failed to stage Bash project changes."
         return 1
     fi
 
-    # 6. Commit and push
-    if ! git -C "$REPO" diff --cached --quiet -- "$TARGET"; then
-        _terminal_msg normal "Push changes."
+    # 6. Commit only projects/bash/ changes
+    if ! git -C "$REPO" diff --cached --quiet -- "$TARGET_DIR"; then
+        _terminal_msg normal "Committing Bash project changes."
 
-        if ! git -C "$REPO" commit -m "Changes to bash configuration"; then
+        if ! git -C "$REPO" commit --only \
+            -m "Update Bash configuration" -- "$TARGET_DIR"; then
             _terminal_msg error "Git commit failed."
             return 1
         fi
 
+        # Push committed changes
         if ! git -C "$REPO" push origin main; then
-            _terminal_msg error "Failed to push. Please investigate."
+            _terminal_msg error "Failed to push changes. Local commit is preserved."
             return 1
         fi
 
-        _terminal_msg success "Successfully pushed the changes."
+        _terminal_msg success "Bash project changes successfully pushed."
     else
-        _terminal_msg normal "No new changes to commit."
+        _terminal_msg normal "No new Bash project changes to commit."
     fi
 
     # 7. Back up existing configuration
@@ -4670,10 +4690,9 @@ bashconfigupdate() {
             return 1
         fi
     fi
-    
-    
+
     # 8. Deploy configuration
-    _terminal_msg normal "Loading Bash configuration."
+    _terminal_msg normal "Deploying Bash configuration."
 
     if ! cp -f "$REPO/$TARGET" "$LIVE"; then
         _terminal_msg error "Failed to deploy Bash configuration."
@@ -4681,16 +4700,21 @@ bashconfigupdate() {
     fi
 
     if ! source "$LIVE"; then
-        _terminal_msg error "Failed to load configuration. Backup: $BACKUP"
+        _terminal_msg error "Failed to load configuration. Backup available at: $BACKUP"
         return 1
     fi
+
     _terminal_msg success "Bash configuration loaded."
 
-    # 9. Cleaning up session
-    _terminal_msg normal "Cleaning up sessions"
-    workspacekill
-    _terminal_msg success "Session closed. Restarting terminal."
-   
+    # 9. Clean up workspace session
+    _terminal_msg normal "Cleaning up sessions."
+
+    if ! workspacekill; then
+        _terminal_msg warning "Workspace session cleanup reported an error."
+    fi
+
+    _terminal_msg success "Session cleanup completed. Restarting terminal."
+
     # 10. Restart interactive Bash
     exec bash
 }
