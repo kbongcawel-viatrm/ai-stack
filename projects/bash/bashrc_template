@@ -1084,93 +1084,141 @@ workspacehardenpermission() {
 
 
 # Harden writable paths
+
 workspacehardentemppaths() {
     local unit_dir="/etc/systemd/system"
     local p unit dropin current current_target fstype opt options tmpfile failures=0 applied=0
     local -a targets=("/tmp" "/dev/shm") _mount_opts=()
 
-    if (( EUID != 0 )); then
-        _terminal_msg error "Run this function with sudo/root privileges."
+    if ! command -v run0 >/dev/null 2>&1; then
+        _terminal_msg error "run0 is not available."
         return 1
     fi
 
+    for cmd in findmnt systemd-escape; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            _terminal_msg error "Required command not found: ${cmd}"
+            return 1
+        fi
+    done
+
     _terminal_msg normal "Hardening supported temporary tmpfs mounts."
+    _terminal_msg normal "Privileged operations will use run0."
     _terminal_msg normal "No /etc/fstab changes will be made."
     _terminal_msg warning "Only /tmp and /dev/shm are considered; /var/tmp is intentionally unchanged."
 
     for p in "${targets[@]}"; do
-        # Never remount a parent filesystem when the path is only a directory.
-        read -r current_target fstype current < <(findmnt -nro TARGET,FSTYPE,OPTIONS -T "$p" 2>/dev/null) || {
+        read -r current_target fstype current < <(
+            findmnt -nro TARGET,FSTYPE,OPTIONS -T "$p" 2>/dev/null
+        ) || {
             _terminal_msg warning "Cannot inspect ${p}; skipping."
             continue
         }
+
         if [[ "$current_target" != "$p" || "$fstype" != "tmpfs" ]]; then
             _terminal_msg warning "${p} is not a dedicated tmpfs mount (target=${current_target:-unknown}, type=${fstype:-unknown}); skipping."
             continue
         fi
 
-        unit="$(systemd-escape --path --suffix=mount "$p")"
+        unit="$(systemd-escape --path --suffix=mount "$p")" || {
+            _terminal_msg error "Failed to generate systemd mount unit for ${p}."
+            ((failures++))
+            continue
+        }
+
         dropin="${unit_dir}/${unit}.d/10-hardening.conf"
 
-        # Preserve current mount options (including size, quota and SELinux
-        # labels), while removing permissive counterparts and enforcing flags.
+        # Preserve existing options while enforcing security flags.
         options=""
         IFS=',' read -r -a _mount_opts <<< "$current"
+
         for opt in "${_mount_opts[@]}"; do
             case "$opt" in
-                exec|suid|dev) continue ;;
-                *) options+="${options:+,}${opt}" ;;
+                exec|suid|dev|noexec|nosuid|nodev)
+                    continue
+                    ;;
+                *)
+                    options+="${options:+,}${opt}"
+                    ;;
             esac
         done
-        options+=",nosuid,nodev,noexec"
 
-        install -d -o root -g root -m 0755 "${unit_dir}/${unit}.d" || return 1
-        tmpfile="$(mktemp "${dropin}.XXXXXX")" || return 1
-        {
-            printf '[Mount]\n'
-            printf 'Options=%s\n' "$options"
-        } > "$tmpfile" || {
-            rm -f -- "$tmpfile"
-            return 1
+        options+="${options:+,}nosuid,nodev,noexec"
+
+        if ! run0 install -d -o root -g root -m 0755 \
+            "${unit_dir}/${unit}.d"; then
+            _terminal_msg error "Failed to create systemd drop-in directory for ${p}."
+            ((failures++))
+            continue
+        fi
+
+        tmpfile="$(run0 mktemp "${dropin}.XXXXXX")" || {
+            _terminal_msg error "Failed to create temporary drop-in for ${p}."
+            ((failures++))
+            continue
         }
-        chown root:root "$tmpfile" && chmod 0644 "$tmpfile" || {
-            rm -f -- "$tmpfile"
-            return 1
-        }
-        mv -f -- "$tmpfile" "$dropin" || {
-            rm -f -- "$tmpfile"
-            return 1
-        }
+
+        if ! printf '[Mount]\nOptions=%s\n' "$options" |
+            run0 tee "$tmpfile" >/dev/null; then
+            run0 rm -f -- "$tmpfile"
+            _terminal_msg error "Failed to write drop-in for ${p}."
+            ((failures++))
+            continue
+        fi
+
+        if ! run0 chown root:root "$tmpfile" ||
+           ! run0 chmod 0644 "$tmpfile" ||
+           ! run0 mv -f -- "$tmpfile" "$dropin"; then
+            run0 rm -f -- "$tmpfile"
+            _terminal_msg error "Failed to install drop-in for ${p}."
+            ((failures++))
+            continue
+        fi
+
         ((applied++))
+        _terminal_msg success "Installed systemd mount drop-in for ${p}."
     done
 
     if (( applied == 0 )); then
+        if (( failures > 0 )); then
+            _terminal_msg error "No mount drop-ins were installed."
+            return 1
+        fi
+
         _terminal_msg warning "No dedicated /tmp or /dev/shm tmpfs mounts were found; no mount changes were made."
         return 0
     fi
 
-    systemctl daemon-reload || return $?
+    if ! run0 systemctl daemon-reload; then
+        _terminal_msg error "systemd daemon-reload failed."
+        return 1
+    fi
+
     for p in "${targets[@]}"; do
-        # Re-check before remounting to avoid acting on a changed mount layout.
-        read -r current_target fstype < <(findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null) || continue
+        read -r current_target fstype < <(
+            findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null
+        ) || continue
+
         [[ "$current_target" == "$p" && "$fstype" == "tmpfs" ]] || {
             _terminal_msg warning "Mount layout changed for ${p}; skipping remount."
             continue
         }
 
-        if ! mount -o remount "$p"; then
+        if ! run0 mount -o remount "$p"; then
             _terminal_msg error "Failed to remount ${p}; its drop-in will apply at the next mount."
             ((failures++))
             continue
         fi
 
-        current="$(findmnt -no OPTIONS -T "$p" 2>/dev/null)" || current=""
+        current="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || current=""
+
         _terminal_line normal
         printf '%-12s %s\n' "$p" "$current"
+
         if [[ ",${current}," != *",noexec,"* ||
               ",${current}," != *",nosuid,"* ||
               ",${current}," != *",nodev,"* ]]; then
-            _terminal_msg error "Required flags are not active on ${p}."
+            _terminal_msg error "Required security flags are not active on ${p}."
             ((failures++))
         else
             _terminal_msg success "${p} has noexec,nosuid,nodev."
@@ -1178,15 +1226,29 @@ workspacehardentemppaths() {
     done
 
     if (( failures > 0 )); then
-        _terminal_msg warning "Review failed mount checks. /etc/fstab was not modified."
+        _terminal_msg warning "One or more operations failed. Review the output. /etc/fstab was not modified."
         return 1
     fi
 
     _terminal_msg success "Temporary tmpfs hardening installed and verified."
+    return 0
 }
 
+
 workspacehardentemppath_switch() {
-    local mode="${1:-}" p target fstype
+    local mode="${1:-}" p target fstype current
+    local failures=0
+
+    if ! command -v run0 >/dev/null 2>&1; then
+        _terminal_msg error "run0 is not available."
+        return 1
+    fi
+
+    if ! command -v findmnt >/dev/null 2>&1; then
+        _terminal_msg error "findmnt is not available."
+        return 1
+    fi
+
     case "$mode" in
         on|off) ;;
         *)
@@ -1196,28 +1258,65 @@ workspacehardentemppath_switch() {
     esac
 
     for p in /tmp /dev/shm; do
-        read -r target fstype < <(findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null) || {
+        read -r target fstype < <(
+            findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null
+        ) || {
             _terminal_msg warning "Cannot inspect ${p}; skipping."
             continue
         }
+
         if [[ "$target" != "$p" || "$fstype" != "tmpfs" ]]; then
             _terminal_msg warning "${p} is not a dedicated tmpfs mount; skipping."
             continue
         fi
 
         if [[ "$mode" == "on" ]]; then
-            run0 mount -o remount,exec "$p" || return $?
+            if ! run0 mount -o remount,exec "$p"; then
+                _terminal_msg error "Failed to enable execution on ${p}."
+                ((failures++))
+                continue
+            fi
         else
-            run0 mount -o remount,noexec "$p" || return $?
+            if ! run0 mount -o remount,noexec "$p"; then
+                _terminal_msg error "Failed to restore noexec on ${p}."
+                ((failures++))
+                continue
+            fi
+        fi
+
+        current="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || current=""
+
+        if [[ "$mode" == "on" ]]; then
+            if [[ ",${current}," == *",noexec,"* ]]; then
+                _terminal_msg error "Execution is still disabled on ${p}."
+                ((failures++))
+            else
+                _terminal_msg success "Execution temporarily enabled on ${p}."
+            fi
+        else
+            if [[ ",${current}," != *",noexec,"* ]]; then
+                _terminal_msg error "noexec is not active on ${p}."
+                ((failures++))
+            else
+                _terminal_msg success "noexec restored on ${p}."
+            fi
         fi
     done
 
+    if (( failures > 0 )); then
+        _terminal_msg error "One or more mount operations failed."
+        return 1
+    fi
+
     if [[ "$mode" == "on" ]]; then
-        _terminal_msg warning "Execution was temporarily enabled on eligible tmpfs mounts. Run 'workspacehardentemppath_switch off' to restore noexec."
+        _terminal_msg warning "Execution is temporarily enabled on eligible tmpfs mounts. Run 'workspacehardentemppath_switch off' to restore noexec."
     else
         _terminal_msg success "noexec restored on eligible tmpfs mounts."
     fi
+
+    return 0
 }
+
 
 # Mistral fix
 
@@ -1294,98 +1393,135 @@ _workspace_select_ssh_key() {
 
 # Dedicated SSH agent for a selected workspace key.
 # Usage: workspaceconnect [path/to/private_key]
+
 workspaceconnect() {
     _terminal_msg normal "Creating temporary workspace access."
-    local key agent_output
 
-    if ! declare -F tcat >/dev/null ||
+    local key agent_output parsed_sock parsed_pid input
+
+    if ! declare -F _workspace_select_ssh_key >/dev/null ||
        ! command -v ssh-agent >/dev/null 2>&1 ||
        ! command -v ssh-add >/dev/null 2>&1; then
-        _terminal_msg error "Missing required tools (tcat, ssh-agent, or ssh-add)."
+        _terminal_msg error "Missing required SSH selection or agent tools."
         return 1
     fi
 
+    # Resolve the requested key.
     if [[ -n "${1:-}" ]]; then
-        local input="${1/#\~/$HOME}"
-        # Resolve key: check exact/relative path first, then fallback to ~/.ssh/
+        input="${1/#\~/$HOME}"
+
         if [[ -f "$input" ]]; then
             key="$input"
         elif [[ -f "$HOME/.ssh/$input" ]]; then
             key="$HOME/.ssh/$input"
         else
-            _terminal_msg error "SSH key not found: '$1' (checked current path and ~/.ssh/)"
+            _terminal_msg error "SSH key not found: $1"
             return 1
         fi
+
         HOME_SECURITY_SSH_KEY="$key"
     else
         if ! _workspace_select_ssh_key "${HOME_SECURITY_SSH_KEY:-}"; then
             return 1
         fi
+
         key="$WORKSPACE_SSH_KEY"
         HOME_SECURITY_SSH_KEY="$key"
     fi
 
-    if [[ ! -r "$key" ]]; then
-        _terminal_msg error "SSH key is unreadable (check permissions): $key"
+    if [[ ! -f "$key" || ! -r "$key" ]]; then
+        _terminal_msg error "SSH key is missing or unreadable: $key"
         return 1
     fi
 
-    # Reuse existing dedicated agent if still alive and socket exists
+    # Reuse an existing dedicated agent if it is healthy.
     if [[ -n "${HOME_SECURITY_SSH_AGENT_PID:-}" ]] &&
+       [[ "$HOME_SECURITY_SSH_AGENT_PID" =~ ^[0-9]+$ ]] &&
        kill -0 "$HOME_SECURITY_SSH_AGENT_PID" 2>/dev/null &&
        [[ -S "${HOME_SECURITY_SSH_AUTH_SOCK:-}" ]]; then
+
         export SSH_AGENT_PID="$HOME_SECURITY_SSH_AGENT_PID"
         export SSH_AUTH_SOCK="$HOME_SECURITY_SSH_AUTH_SOCK"
-        # Refresh the 5-minute key timer
+
         if ssh-add -t 300 "$key" >/dev/null 2>&1; then
-            _terminal_msg success "Temporary workspace access is already active (timer refreshed to 5m)."
+            _terminal_msg success "Temporary workspace access refreshed (5-minute lifetime)."
             return 0
         fi
     fi
 
-    # Clean up any stale PID/socket before starting fresh (no run0 needed for shell functions)
-    if declare -F workspacekill >/dev/null 2>&1; then
-        workspacekill >/dev/null 2>&1 || true
+    # Clean up only a previously tracked workspace agent.
+    if [[ -n "${HOME_SECURITY_SSH_AGENT_PID:-}${HOME_SECURITY_SSH_AUTH_SOCK:-}" ]]; then
+        if declare -F workspacekill >/dev/null 2>&1; then
+            workspacekill >/dev/null 2>&1 || true
+        fi
     fi
 
-    # Preserve the current SSH agent environment (e.g., gcr-ssh-agent)
+    # Preserve the existing SSH agent environment.
     HOME_SECURITY_PREV_SOCK="${SSH_AUTH_SOCK-}"
     HOME_SECURITY_PREV_PID="${SSH_AGENT_PID-}"
     HOME_SECURITY_PREV_SOCK_SET=${SSH_AUTH_SOCK+x}
     HOME_SECURITY_PREV_PID_SET=${SSH_AGENT_PID+x}
 
-    # Start a dedicated agent without printing its environment
-    if ! agent_output=$(umask 077; ssh-agent -s 2>/dev/null); then
+    # Start a dedicated agent.
+    if ! agent_output="$(umask 077; ssh-agent -s 2>/dev/null)"; then
         _terminal_msg error "Could not start the dedicated SSH agent."
         return 1
     fi
 
-    # Parse only the two expected assignments emitted by ssh-agent -s.
-    if [[ "$agent_output" =~ SSH_AUTH_SOCK=([^\;[:space:]]+) ]] &&
-       [[ "$agent_output" =~ SSH_AGENT_PID=([0-9]+) ]]; then
-        SSH_AUTH_SOCK="${BASH_REMATCH[1]}"
-        [[ "$agent_output" =~ SSH_AGENT_PID=([0-9]+) ]] || return 1
-        SSH_AGENT_PID="${BASH_REMATCH[1]}"
-    else
-        _terminal_msg error "Unexpected ssh-agent startup output; refusing to evaluate it."
+    # Parse socket and PID independently.
+    # IMPORTANT: BASH_REMATCH is overwritten by every successful regex.
+    parsed_sock=""
+    parsed_pid=""
+
+    if [[ "$agent_output" =~ SSH_AUTH_SOCK=([^\\;[:space:]]+) ]]; then
+        parsed_sock="${BASH_REMATCH[1]}"
+    fi
+
+    if [[ "$agent_output" =~ SSH_AGENT_PID=([0-9]+) ]]; then
+        parsed_pid="${BASH_REMATCH[1]}"
+    fi
+
+    if [[ -z "$parsed_sock" || ! "$parsed_pid" =~ ^[0-9]+$ ]]; then
+        [[ "$parsed_pid" =~ ^[0-9]+$ ]] &&
+            kill -TERM "$parsed_pid" 2>/dev/null || true
+
+        _terminal_msg error "Invalid ssh-agent startup output; socket or PID missing."
         return 1
     fi
-    export SSH_AUTH_SOCK SSH_AGENT_PID
-    HOME_SECURITY_SSH_AGENT_PID="$SSH_AGENT_PID"
-    HOME_SECURITY_SSH_AUTH_SOCK="$SSH_AUTH_SOCK"
 
-    # Load the key for 5 minutes
+    # Verify that the agent process and socket actually exist.
+    if ! kill -0 "$parsed_pid" 2>/dev/null ||
+       [[ ! -S "$parsed_sock" ]]; then
+        kill -TERM "$parsed_pid" 2>/dev/null || true
+        _terminal_msg error "SSH agent started without a usable process or socket."
+        return 1
+    fi
+
+    # Export the validated agent environment.
+    SSH_AUTH_SOCK="$parsed_sock"
+    SSH_AGENT_PID="$parsed_pid"
+
+    export SSH_AUTH_SOCK SSH_AGENT_PID
+
+    HOME_SECURITY_SSH_AGENT_PID="$parsed_pid"
+    HOME_SECURITY_SSH_AUTH_SOCK="$parsed_sock"
+
+    # Load the key with a 5-minute lifetime.
     if ! ssh-add -t 300 "$key" >/dev/null; then
-        declare -F workspacekill >/dev/null 2>&1 && workspacekill >/dev/null 2>&1
+        workspacekill
         _terminal_msg error "Could not load the SSH key: $key"
         return 1
     fi
 
-    # Clean up on normal exit OR terminal window close (HUP)
+    # Preserve the existing cleanup behavior.
     trap 'workspacekill' EXIT HUP
-    _terminal_msg success "Workspace access initialized using $(basename "$key") (PID $HOME_SECURITY_SSH_AGENT_PID; 5m lifetime)."
+
+    _terminal_msg success \
+        "Workspace access initialized using $(basename "$key") (PID $HOME_SECURITY_SSH_AGENT_PID; 5-minute lifetime)."
+
     _terminal_msg warning "Access is terminated when this terminal exits."
 }
+
 
 
 # Kill all ssh-agent processes owned by all users.
@@ -4894,8 +5030,9 @@ export PATH
 # Default visual and editor
 export EDITOR=/usr/bin/vim
 export VISUAL=/usr/bin/vim
-export BASHRC_TEMPLATE=$HOME/workspace/ai-stack/projects/bash/bashrc_template
-export WORKSPACE="${WORKSPACE:-$HOME/workspace}"
+export BASHRC_TEMPLATE=/var/home/kbongcawel/workspace/ai-stack/projects/bash/bashrc_template
+export BASHRC_VALIDATED=/var/home/kbongcawel/workspace/ai-stack/projects/bash/bashrc_template.validated
+export WORKSPACE="${WORKSPACE:-$/var/home/kbongcawel/workspace}"
 
 # Shell history behavior
 # History is an audit aid, not a secret store. Leading-space commands are
