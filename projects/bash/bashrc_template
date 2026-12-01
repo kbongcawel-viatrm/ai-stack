@@ -275,14 +275,14 @@ workspaceconfigcheck() {
 # Source .bashrc
 bashconfigsource(){
 _terminal_msg normal "Loading bash configuration"
-source /var/home/kim/.bashrc
+source /var/home/kbongcawel/.bashrc
 _terminal_msg success "Done"
 exec bash
 }
 
 # Workspace navigator
 workspace() {
-    local target_dir="/var/home/kim/workspace"
+    local target_dir="/var/home/kbongcawel/workspace"
     local item choice keyword selected_folder choice_num i
     local -a folders=() matches=()
 
@@ -3420,7 +3420,7 @@ podmanexportlogs() {
         if [ -d "$TARGET_DIR" ]; then
            _terminal_msg normal "Adjusting permissions for $TARGET_DIR..."
            chmod 775 -R "$TARGET_DIR"
-           chown kim:kim -R "$TARGET_DIR"
+           chown kbongcawel:kbongcawel -R "$TARGET_DIR"
            _terminal_msg success "Done granting access to nonroot users."
         fi
     else
@@ -3485,13 +3485,13 @@ loadsoftaskill(){
 # Backup firewall config
 firewallbackup(){
 
-local backup_root="${1:-/var/home/kim/workspace/firewall/backups/}"
+local backup_root="${1:-/var/home/kbongcawel/workspace/firewall/backups/}"
 
 run0 bash -s -- "$backup_root" <<'ROOT_SCRIPT'
 set -Eeuo pipefail
 umask 077
 
-BACKUP_ROOT="${1:-/var/home/kim/workspace/firewall/backups/}"
+BACKUP_ROOT="${1:-/var/home/kbongcawel/workspace/firewall/backups/}"
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 BACKUP_NAME="firewalld-${TIMESTAMP}"
 WORK_DIR=""
@@ -4302,55 +4302,6 @@ boxmode(){
  toolbox enter sredev
 }
 
-# Devin Kamoji
-cheerdevin(){
-    local c1="\e[1;36m" # Bold Cyan
-    local c2="\e[1;35m" # Bold Magenta
-    local y="\e[1;33m"  # Bold Yellow
-    local g="\e[1;32m"  # Bold Green
-    local r="\e[0m"     # Reset
-
-    echo -e "${c1}╔══════════════════════════════════════════════════╗${r}"
-    for i in {1..3}; do
-        printf "\r${c1}║${r}  ${c1}🔧╰[ ⁰﹏⁰ ]╯🔋${r}   ${y}⚡ charging...${r}   ${c2}🪛┗[© ♒ ©]┛🪫${r}  ${c1}║${r}"
-        sleep 0.4
-        printf "\r${c1}║${r}  ${c1}🔧╭[ ⁰﹏⁰ ]╮🔋${r}   ${y}⚡⚡ syncing...${r}   ${c2}🪛┏[© ♒ ©]┓🪫${r}  ${c1}║${r}"
-        sleep 0.4
-    done
-    printf "\r${c1}║${r}  ${g}⚡╰[ ⁰◡⁰ ]╯🔋${r}   ${g}✨ POWER FULL ✨${r}  ${g}🪛┗[© ▽ ©]┛🔋${r}  ${c1}║${r}\n"
-    echo -e "${c1}╚══════════════════════════════════════════════════╝${r}"
-}
-
-cheerdevin2(){
-printf "\e[1;36m🔧╰[ ⁰﹏⁰ ]╯🔋\e[0m   \e[1;35m🪛┗[© ♒ ©]┛🪫\e[0m\n"
-}
-
-cheerdevin3(){
-    local cyan="\e[1;36m"
-    local mag="\e[1;35m"
-    local blue="\e[1;34m"
-    local yel="\e[1;33m"
-    local grn="\e[1;32m"
-    local rst="\e[0m"
-
-    case "$1" in
-        cry)
-            echo -e "${blue}💧╰[ ⁰〒⁰ ]╯🪫${rst}   ${blue}😭┗[© ﹏ ©]┛🪫${rst}"
-            ;;
-        laugh)
-            echo -e "${yel}😆╰[ >▽< ]╯🔋${rst}   ${yel}🤣┗[© ᗜ ©]┛🔋${rst}"
-            ;;
-        celebrate)
-            echo -e "${grn}🎉╰[ ⁰✧⁰ ]╯🔋${rst}   ${mag}🥳┗[© ◡ ©]┛🎊${rst}"
-            ;;
-        *)
-            echo -e "Usage: bot_mood [cry|laugh|celebrate]\n"
-            echo -e "Cry:       ${blue}💧╰[ ⁰〒⁰ ]╯🪫${rst}   ${blue}😭┗[© ﹏ ©]┛🪫${rst}"
-            echo -e "Laugh:     ${yel}😆╰[ >▽< ]╯🔋${rst}   ${yel}🤣┗[© ᗜ ©]┛🔋${rst}"
-            echo -e "Celebrate: ${grn}🎉╰[ ⁰✧⁰ ]╯🔋${rst}   ${mag}🥳┗[© ◡ ©]┛🎊${rst}"
-            ;;
-    esac
-}
 
 #  EXPORTS  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 #
@@ -4362,12 +4313,13 @@ export EDITOR=/usr/bin/vim
 export VISUAL=/usr/bin/vim
 export BUN_JSC_useJIT=1
 export JavaScriptCoreUseJIT=1
-export BASHRC_TEMPLATE=projects/bash/bashrc_template
+export BASHRC_TEMPLATE=$HOME/workspace/ai-stack/projects/bash/bashrc_template
 
 # Shell history behavior
 export HISTCONTROL=ignoreboth
 export HISTIGNORE="passwd:run0*:sudo*:*api_key*:*token*:*secret*:run0edit:workspace*:kses*:shazam*"
-export PROMPT_COMMAND="history -a; $PROMPT_COMMAND"
+export PROMPT_COMMAND='printf "\e[>4m\e[<u"; history -a; '"$PROMPT_COMMAND"
+export WORKSPACE=/var/home/kbongcawel/workspace
 
 # Automatically log out after 10 minutes of inactivity, unless already readonly.
 if [[ "${TMOUT@a}" != *r* ]]; then
@@ -4396,26 +4348,3 @@ alias run0ctlenable='run0 systemctl enable --now'
 alias run0ctlstop='run0 systemctl stop'
 alias run0journal='run0 journalctl -u'
 alias vibe='vibe --continue --yolo'
-
-#  source ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-source ~/.safety/.safety_profile
-
-
-#  FUNCTIONS ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-
-# run security-assessor MCP server on 127.0.0.1:8080/mcp
-security-assessor-enable(){
-  cd ~/workspace/cloudflare-workspace/projects/security-assessor || return 1
-  if ss -tln | grep -q '127.0.0.1:8080'; then
-    echo "security-assessor already listening on 127.0.0.1:8080"
-    return 0
-  fi
-  nohup .venv/bin/python server.py > /tmp/security-assessor.log 2>&1 &
-  echo "security-assessor starting on 127.0.0.1:8080/mcp (pid $!; log: /tmp/security-assessor.log)"
-}
-
-# fast-reload running shell with the current bashrc_template
-fastreload(){
-  source ~/workspace/ai-stack/projects/bash/bashrc_template 2>/dev/null || source ~/.bashrc
-  echo "fastreload: shell config reloaded"
-}
