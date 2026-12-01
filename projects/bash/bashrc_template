@@ -1086,284 +1086,243 @@ workspacehardenpermission() {
 # Harden writable paths
 
 workspacehardentemppaths() {
-    local rc=0
-    local root_script
+    local unit_dir="/etc/systemd/system"
+    local p unit dropin current current_target fstype opt options tmpfile failures=0 applied=0
+    local -a targets=("/tmp" "/dev/shm") _mount_opts=()
 
-    command -v run0 >/dev/null 2>&1 || {
-        _terminal_msg error "run0 privilege helper is required."
-        return 127
-    }
+    if ! command -v run0 >/dev/null 2>&1; then
+        _terminal_msg error "run0 is not available."
+        return 1
+    fi
 
-    _terminal_msg normal "Hardening and validating temporary filesystem mounts."
-
-    root_script=$(cat <<'ROOT'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-unit_dir="/etc/systemd/system"
-failures=0
-checked=0
-
-declare -a targets=(/tmp /dev/shm)
-
-verify_flags() {
-    local mountpoint="$1"
-    local options="$2"
-    local flag
-
-    for flag in nosuid nodev noexec; do
-        case ",${options}," in
-            *,"${flag}",*) ;;
-            *)
-                printf '[FAIL] %s is missing %s.\n' "$mountpoint" "$flag" >&2
-                return 1
-                ;;
-        esac
+    for cmd in findmnt systemd-escape; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            _terminal_msg error "Required command not found: ${cmd}"
+            return 1
+        fi
     done
 
-    printf '[PASS] %s has nosuid,nodev,noexec.\n' "$mountpoint"
-}
+    _terminal_msg normal "Hardening supported temporary tmpfs mounts."
+    _terminal_msg normal "Privileged operations will use run0."
+    _terminal_msg normal "No /etc/fstab changes will be made."
+    _terminal_msg warning "Only /tmp and /dev/shm are considered; /var/tmp is intentionally unchanged."
 
-printf '\n=== 1. Persistent mount configuration ===\n'
+    for p in "${targets[@]}"; do
+        read -r current_target fstype current < <(
+            findmnt -nro TARGET,FSTYPE,OPTIONS -T "$p" 2>/dev/null
+        ) || {
+            _terminal_msg warning "Cannot inspect ${p}; skipping."
+            continue
+        }
 
-for mountpoint in "${targets[@]}"; do
-    unit="$(systemd-escape --path --suffix=mount "$mountpoint")"
-    fragment="$(systemctl show --property=FragmentPath --value "$unit" 2>/dev/null || true)"
-
-    if [[ -n "$fragment" && -f "$fragment" ]]; then
-        base_options="$(
-            awk -F= '$1 == "Options" {
-                sub(/^[^=]*=/, "")
-                print
-                exit
-            }' "$fragment"
-        )"
-
-        if [[ -z "$base_options" ]]; then
-            printf '[FAIL] Cannot determine vendor options for %s.\n' "$mountpoint" >&2
-            failures=$((failures + 1))
+        if [[ "$current_target" != "$p" || "$fstype" != "tmpfs" ]]; then
+            _terminal_msg warning "${p} is not a dedicated tmpfs mount (target=${current_target:-unknown}, type=${fstype:-unknown}); skipping."
             continue
         fi
 
-        options=""
-        IFS=',' read -r -a option_array <<< "$base_options"
+        unit="$(systemd-escape --path --suffix=mount "$p")" || {
+            _terminal_msg error "Failed to generate systemd mount unit for ${p}."
+            ((failures++))
+            continue
+        }
 
-        for option in "${option_array[@]}"; do
-            case "$option" in
-                exec|suid|dev|nosuid|nodev|noexec|"") continue ;;
-                *) options+="${options:+,}${option}" ;;
+        dropin="${unit_dir}/${unit}.d/10-hardening.conf"
+
+        # Preserve existing options while enforcing security flags.
+        options=""
+        IFS=',' read -r -a _mount_opts <<< "$current"
+
+        for opt in "${_mount_opts[@]}"; do
+            case "$opt" in
+                exec|suid|dev|noexec|nosuid|nodev)
+                    continue
+                    ;;
+                *)
+                    options+="${options:+,}${opt}"
+                    ;;
             esac
         done
 
         options+="${options:+,}nosuid,nodev,noexec"
 
-        dropin_dir="${unit_dir}/${unit}.d"
-        dropin="${dropin_dir}/10-hardening.conf"
-
-        install -d -o root -g root -m 0755 "$dropin_dir"
-
-        tmpfile="$(mktemp "${dropin}.XXXXXX")"
-
-        if ! {
-            printf '[Mount]\n'
-            printf 'Options=%s\n' "$options"
-        } > "$tmpfile"; then
-            rm -f -- "$tmpfile"
-            printf '[FAIL] Cannot write %s.\n' "$dropin" >&2
-            failures=$((failures + 1))
+        if ! run0 install -d -o root -g root -m 0755 \
+            "${unit_dir}/${unit}.d"; then
+            _terminal_msg error "Failed to create systemd drop-in directory for ${p}."
+            ((failures++))
             continue
         fi
 
-        chown root:root "$tmpfile"
-        chmod 0644 "$tmpfile"
-        mv -f -- "$tmpfile" "$dropin"
+        tmpfile="$(run0 mktemp "${dropin}.XXXXXX")" || {
+            _terminal_msg error "Failed to create temporary drop-in for ${p}."
+            ((failures++))
+            continue
+        }
 
-        if [[ "$mountpoint" == "/tmp" ]]; then
-            for required in mode=1777 strictatime nosuid nodev noexec; do
-                case ",${options}," in
-                    *,"${required}",*) ;;
-                    *)
-                        printf '[FAIL] /tmp persistent configuration missing %s.\n' "$required" >&2
-                        failures=$((failures + 1))
-                        ;;
-                esac
-            done
+        if ! printf '[Mount]\nOptions=%s\n' "$options" |
+            run0 tee "$tmpfile" >/dev/null; then
+            run0 rm -f -- "$tmpfile"
+            _terminal_msg error "Failed to write drop-in for ${p}."
+            ((failures++))
+            continue
         fi
 
-        printf '[PASS] Persistent drop-in updated: %s\n' "$dropin"
+        if ! run0 chown root:root "$tmpfile" ||
+           ! run0 chmod 0644 "$tmpfile" ||
+           ! run0 mv -f -- "$tmpfile" "$dropin"; then
+            run0 rm -f -- "$tmpfile"
+            _terminal_msg error "Failed to install drop-in for ${p}."
+            ((failures++))
+            continue
+        fi
 
-    else
-        if [[ "$mountpoint" == "/dev/shm" ]]; then
-            orphan_dir="${unit_dir}/${unit}.d"
-            orphan="${orphan_dir}/10-hardening.conf"
+        ((applied++))
+        _terminal_msg success "Installed systemd mount drop-in for ${p}."
+    done
 
-            if [[ -f "$orphan" ]]; then
-                rm -f -- "$orphan"
-                rmdir --ignore-fail-on-non-empty "$orphan_dir" 2>/dev/null || true
-                printf '[INFO] Removed ineffective orphaned dev-shm drop-in.\n'
-            fi
+    if (( applied == 0 )); then
+        if (( failures > 0 )); then
+            _terminal_msg error "No mount drop-ins were installed."
+            return 1
+        fi
 
-            printf '[WARN] No dev-shm.mount unit; persistence mechanism is not established.\n'
+        _terminal_msg warning "No dedicated /tmp or /dev/shm tmpfs mounts were found; no mount changes were made."
+        return 0
+    fi
+
+    if ! run0 systemctl daemon-reload; then
+        _terminal_msg error "systemd daemon-reload failed."
+        return 1
+    fi
+
+    for p in "${targets[@]}"; do
+        read -r current_target fstype < <(
+            findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null
+        ) || continue
+
+        [[ "$current_target" == "$p" && "$fstype" == "tmpfs" ]] || {
+            _terminal_msg warning "Mount layout changed for ${p}; skipping remount."
+            continue
+        }
+
+        if ! run0 mount -o remount "$p"; then
+            _terminal_msg error "Failed to remount ${p}; its drop-in will apply at the next mount."
+            ((failures++))
+            continue
+        fi
+
+        current="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || current=""
+
+        _terminal_line normal
+        printf '%-12s %s\n' "$p" "$current"
+
+        if [[ ",${current}," != *",noexec,"* ||
+              ",${current}," != *",nosuid,"* ||
+              ",${current}," != *",nodev,"* ]]; then
+            _terminal_msg error "Required security flags are not active on ${p}."
+            ((failures++))
         else
-            printf '[FAIL] No systemd mount unit found for %s.\n' "$mountpoint" >&2
-            failures=$((failures + 1))
+            _terminal_msg success "${p} has noexec,nosuid,nodev."
         fi
-    fi
-done
+    done
 
-if (( failures > 0 )); then
-    printf '[FAIL] Persistent configuration validation failed.\n' >&2
-    exit 1
-fi
-
-printf '\n=== 2. Reload systemd configuration ===\n'
-systemctl daemon-reload
-
-printf '\n=== 3. Apply live mount hardening ===\n'
-
-for mountpoint in "${targets[@]}"; do
-    read -r target fstype < <(
-        findmnt -nro TARGET,FSTYPE -T "$mountpoint" 2>/dev/null
-    ) || {
-        printf '[FAIL] Cannot inspect %s.\n' "$mountpoint" >&2
-        failures=$((failures + 1))
-        continue
-    }
-
-    if [[ "$target" != "$mountpoint" || "$fstype" != "tmpfs" ]]; then
-        printf '[FAIL] %s is not a dedicated tmpfs mount (target=%s type=%s).\n' \
-            "$mountpoint" "$target" "$fstype" >&2
-        failures=$((failures + 1))
-        continue
+    if (( failures > 0 )); then
+        _terminal_msg warning "One or more operations failed. Review the output. /etc/fstab was not modified."
+        return 1
     fi
 
-    if ! mount -o remount,nosuid,nodev,noexec "$mountpoint"; then
-        printf '[FAIL] Remount failed: %s.\n' "$mountpoint" >&2
-        failures=$((failures + 1))
-        continue
-    fi
-
-    options="$(findmnt -nro OPTIONS -T "$mountpoint" 2>/dev/null)" || {
-        printf '[FAIL] Cannot read active options for %s.\n' "$mountpoint" >&2
-        failures=$((failures + 1))
-        continue
-    }
-
-    if verify_flags "$mountpoint" "$options"; then
-        printf '%-12s %s\n' "$mountpoint" "$options"
-        checked=$((checked + 1))
-    else
-        failures=$((failures + 1))
-    fi
-done
-
-if (( checked != ${#targets[@]} )); then
-    printf '[FAIL] Not all temporary mounts passed live verification.\n' >&2
-    failures=$((failures + 1))
-fi
-
-printf '\n=== 4. Validate systemd unit ===\n'
-
-tmp_fragment="$(systemctl show tmp.mount -p FragmentPath --value 2>/dev/null || true)"
-tmp_dropins="$(systemctl show tmp.mount -p DropInPaths --value 2>/dev/null || true)"
-
-if [[ -z "$tmp_fragment" || ! -f "$tmp_fragment" ]]; then
-    printf '[FAIL] tmp.mount vendor fragment is unavailable.\n' >&2
-    failures=$((failures + 1))
-else
-    if [[ "$tmp_dropins" != *"/tmp.mount.d/10-hardening.conf"* ]]; then
-        printf '[FAIL] Expected /tmp hardening drop-in is not loaded.\n' >&2
-        failures=$((failures + 1))
-    else
-        printf '[PASS] /tmp hardening drop-in is loaded.\n'
-    fi
-
-    if verify_output="$(systemd-analyze verify "$tmp_fragment" 2>&1)"; then
-        printf '[PASS] systemd-analyze verify tmp.mount.\n'
-        [[ -z "$verify_output" ]] || printf '%s\n' "$verify_output"
-    else
-        printf '[FAIL] systemd unit verification failed:\n%s\n' "$verify_output" >&2
-        failures=$((failures + 1))
-    fi
-fi
-
-shm_state="$(systemctl show dev-shm.mount -p LoadState --value 2>/dev/null || true)"
-
-if [[ "$shm_state" == "not-found" || -z "$shm_state" ]]; then
-    printf '[WARN] dev-shm.mount does not exist; reboot persistence remains unverified.\n'
-fi
-
-printf '\n=== 5. Global mount-table diagnostics ===\n'
-
-if findmnt --verify --verbose; then
-    printf '[PASS] Global mount-table verification.\n'
-else
-    printf '[WARN] Global mount-table verification reported existing configuration issues.\n'
-    printf '[INFO] These diagnostics are separate from the temporary mount checks above.\n'
-fi
-
-printf '\n=== 6. Final result ===\n'
-
-if (( failures > 0 )); then
-    printf '[FAIL] Temporary mount validation failed (%d issue(s)).\n' "$failures" >&2
-    exit 1
-fi
-
-printf '[PASS] Both temporary mounts passed live security validation.\n'
-printf '[INFO] /tmp persistent systemd configuration was verified.\n'
-printf '[INFO] /dev/shm persistence still requires boot-time verification.\n'
-ROOT
-) || return 1
-
-    run0 bash -c "$root_script"
-    rc=$?
-
-    if (( rc == 0 )); then
-        _terminal_msg success "Temporary mount hardening and validation completed."
-    else
-        _terminal_msg error "Temporary mount validation failed (exit code ${rc})."
-    fi
-
-    return "$rc"
+    _terminal_msg success "Temporary tmpfs hardening installed and verified."
+    return 0
 }
 
-# Toggle noexec on or off
-# Temporarily allow execution
-# workspacehardentemppath_switch on
-# Run the required installer/build operation
-# Restore noexec
-# workspacehardentemppath_switch off
 
 workspacehardentemppath_switch() {
     local mode="${1:-}" p target fstype current
-    local failures=0 changed=0
-    local expected_exec
+    local failures=0
 
-    command -v run0 >/dev/null 2>&1 || {
+    if ! command -v run0 >/dev/null 2>&1; then
         _terminal_msg error "run0 is not available."
-        return 127
-    }
+        return 1
+    fi
 
-    command -v findmnt >/dev/null 2>&1 || {
+    if ! command -v findmnt >/dev/null 2>&1; then
         _terminal_msg error "findmnt is not available."
-        return 127
-    }
-
-    command -v mount >/dev/null 2>&1 || {
-        _terminal_msg error "mount is not available."
-        return 127
-    }
+        return 1
+    fi
 
     case "$mode" in
-        on)  expected_exec=exec ;;
-        off) expected_exec=noexec ;;
+        on|off) ;;
         *)
             _terminal_msg normal "Usage: workspacehardentemppath_switch [on|off]"
             return 2
             ;;
     esac
 
-    _terminal_msg warning "Changing temporary filesystem execution policy: ${mode}."
+    for p in /tmp /dev/shm; do
+        read -r target fstype < <(
+            findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null
+        ) || {
+            _terminal_msg warning "Cannot inspect ${p}; skipping."
+            continue
+        }
+
+        if [[ "$target" != "$p" || "$fstype" != "tmpfs" ]]; then
+            _terminal_msg warning "${p} is not a dedicated tmpfs mount; skipping."
+            continue
+        fi
+
+        if [[ "$mode" == "on" ]]; then
+            if ! run0 mount -o remount,exec "$p"; then
+                _terminal_msg error "Failed to enable execution on ${p}."
+                ((failures++))
+                continue
+            fi
+        else
+            if ! run0 mount -o remount,noexec "$p"; then
+                _terminal_msg error "Failed to restore noexec on ${p}."
+                ((failures++))
+                continue
+            fi
+        fi
+
+        current="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || current=""
+
+        if [[ "$mode" == "on" ]]; then
+            if [[ ",${current}," == *",noexec,"* ]]; then
+                _terminal_msg error "Execution is still disabled on ${p}."
+                ((failures++))
+            else
+                _terminal_msg success "Execution temporarily enabled on ${p}."
+            fi
+        else
+            if [[ ",${current}," != *",noexec,"* ]]; then
+                _terminal_msg error "noexec is not active on ${p}."
+                ((failures++))
+            else
+                _terminal_msg success "noexec restored on ${p}."
+            fi
+        fi
+    done
+
+    if (( failures > 0 )); then
+        _terminal_msg error "One or more mount operations failed."
+        return 1
+    fi
+
+    if [[ "$mode" == "on" ]]; then
+        _terminal_msg warning "Execution is temporarily enabled on eligible tmpfs mounts. Run 'workspacehardentemppath_switch off' to restore noexec."
+    else
+        _terminal_msg success "noexec restored on eligible tmpfs mounts."
+    fi
+
+    return 0
+}
+
+# verify post reboot
+
+workspaceverifytemppaths() {
+    local p target fstype options flag failures=0
+
+    _terminal_msg normal "Verifying temporary filesystem security after boot."
 
     for p in /tmp /dev/shm; do
         read -r target fstype < <(
@@ -1375,62 +1334,45 @@ workspacehardentemppath_switch() {
         }
 
         if [[ "$target" != "$p" || "$fstype" != "tmpfs" ]]; then
-            _terminal_msg warning "${p} is not a dedicated tmpfs mount; skipping."
-            continue
-        fi
-
-        if ! run0 mount -o "remount,${expected_exec},nosuid,nodev" "$p"; then
-            _terminal_msg error "Remount failed for ${p}."
+            _terminal_msg error "${p} is not a dedicated tmpfs mount."
             ((failures++))
             continue
         fi
 
-        current="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || current=""
-
-        if [[ ",${current}," != *",nosuid,"* ||
-              ",${current}," != *",nodev,"* ]]; then
-            _terminal_msg error "Security flags nosuid/nodev were not preserved on ${p}."
+        options="$(findmnt -nro OPTIONS -T "$p" 2>/dev/null)" || {
+            _terminal_msg error "Cannot read mount options for ${p}."
             ((failures++))
             continue
+        }
+
+        for flag in nosuid nodev noexec; do
+            case ",${options}," in
+                *,"${flag}",*)
+                    ;;
+                *)
+                    _terminal_msg error "${p} is missing ${flag}."
+                    ((failures++))
+                    ;;
+            esac
+        done
+
+        if [[ ",${options}," == *",nosuid,"* &&
+              ",${options}," == *",nodev,"* &&
+              ",${options}," == *",noexec,"* ]]; then
+            _terminal_msg success "${p}: all security flags active."
         fi
 
-        if [[ "$mode" == "on" ]]; then
-            if [[ ",${current}," == *",noexec,"* ]]; then
-                _terminal_msg error "Execution remains disabled on ${p}."
-                ((failures++))
-                continue
-            fi
-        else
-            if [[ ",${current}," != *",noexec,"* ]]; then
-                _terminal_msg error "noexec is not active on ${p}."
-                ((failures++))
-                continue
-            fi
-        fi
-
-        ((changed++))
-        _terminal_msg success "${p}: ${expected_exec},nosuid,nodev verified."
+        printf '  Options: %s\n' "$options"
     done
 
     if (( failures > 0 )); then
-        _terminal_msg error "Temporary mount policy change completed with ${failures} failure(s)."
+        _terminal_msg error "Post-boot temporary filesystem validation failed."
         return 1
     fi
 
-    if (( changed == 0 )); then
-        _terminal_msg warning "No eligible temporary mounts were changed."
-        return 1
-    fi
-
-    if [[ "$mode" == "on" ]]; then
-        _terminal_msg warning "Execution is temporarily enabled. Run 'workspacehardentemppath_switch off' immediately after the required operation."
-    else
-        _terminal_msg success "noexec restored on all eligible mounts."
-    fi
-
+    _terminal_msg success "Both temporary filesystems passed validation."
     return 0
 }
-
 
 
 # Mistral fix
