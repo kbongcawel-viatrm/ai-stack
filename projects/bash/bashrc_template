@@ -4262,7 +4262,7 @@ fastpush() {
 
 # Fast validate
 fastreload() {
-    local template="${BASHRC_TEMPLATE:-$HOME/workspace/ai-stack/projects/bash/bashrc_template}"
+    local template="${BASHRC_TEMPLATE:-/var/home/kbongcawel/workspace/ai-stack/projects/bash/bashrc_template}"
     local target="${BASHRC:-$HOME/.bashrc}"
 
     _terminal_msg normal " ⚡️ Superfast validation: $template ⚡️"
