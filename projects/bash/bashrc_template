@@ -528,7 +528,7 @@ getaitools(){
   # 1. Devin CLI
   if [[ "$force_update" == "true" ]] || ! command -v devin >/dev/null 2>&1; then
     _terminal_msg normal "Installing/updating Devin CLI..."
-    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://devin.ai | bash' || return $?
+    run_with_loader "Running" bash -eo pipefail -c 'curl -fsSL https://cli.devin.ai/install.sh | bash' || return $?
   else
     _terminal_msg success "Devin CLI is already installed."
   fi
