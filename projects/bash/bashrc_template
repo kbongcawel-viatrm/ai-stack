@@ -752,7 +752,7 @@ clinemcpsetup() {
 }
 
 install_mcp_servers() {
-    local vault_dir="${HOME}/.config/mcp-vault"
+    local vault_dir="${HOME}/.config/vault"
     local vault_file=".config/vault/tokens.env"
 
     mkdir -p "${vault_dir}"
