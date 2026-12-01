@@ -4331,12 +4331,6 @@ fi
 
 # Aliases
 alias run0='run0 -i'
-alias cline='cline --auto-approve'
-alias distro='distrobox'
-alias tlbx='toolbox'
-alias tlbxen='toolbox enter'
-alias tlbxli='toolbox list'
-alias tlbxcr='toolbox create'
 alias ls='ls -alt'
 alias tree='tree -L'
 alias run0ctl='run0 systemctl'
@@ -4346,4 +4340,3 @@ alias run0ctlstatus='run0 systemctl status'
 alias run0ctlenable='run0 systemctl enable --now'
 alias run0ctlstop='run0 systemctl stop'
 alias run0journal='run0 journalctl -u'
-alias vibe='vibe --continue --yolo'
