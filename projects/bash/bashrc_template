@@ -4304,22 +4304,20 @@ boxmode(){
 
 
 #  EXPORTS  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-#
 # Export PATH after the early PATH bootstrap and bashrc.d loading.
 export PATH
 
 # Default visual and editor
 export EDITOR=/usr/bin/vim
 export VISUAL=/usr/bin/vim
-export BUN_JSC_useJIT=1
-export JavaScriptCoreUseJIT=1
 export BASHRC_TEMPLATE=$HOME/workspace/ai-stack/projects/bash/bashrc_template
+export WORKSPACE=/var/home/kbongcawel/workspace
+export PROMPT_COMMAND='printf "\e[>4m\e[<u"; history -a; '"$PROMPT_COMMAND"
 
 # Shell history behavior
 export HISTCONTROL=ignoreboth
 export HISTIGNORE="passwd:run0*:sudo*:*api_key*:*token*:*secret*:run0edit:workspace*:kses*:shazam*"
 export PROMPT_COMMAND='printf "\e[>4m\e[<u"; history -a; '"$PROMPT_COMMAND"
-export WORKSPACE=/var/home/kbongcawel/workspace
 
 # Automatically log out after 10 minutes of inactivity, unless already readonly.
 if [[ "${TMOUT@a}" != *r* ]]; then
