@@ -535,7 +535,13 @@ getaitools(){
     else
         _terminal_msg success " Codex CLI is already installed."
     fi
-
+    
+    if ! command -v kiro >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/kiro" ]]; then
+        _terminal_msg normal "Installing Kiro CLI..."
+        run_with_loader "Running" bash -c 'curl -fsSL https://cli.kiro.dev/install | bash' || return $?
+    else
+        _terminal_msg success " Kiro CLI is already installed."
+    fi
 
 
     _terminal_msg success " Workspace AI setup complete. 🧠"
@@ -745,6 +751,268 @@ clinemcpsetup() {
     printf 'Start Cline from this shell so it inherits the exported variables.\n'
 }
 
+install_mcp_servers() {
+    local vault_dir="${HOME}/.config/mcp-vault"
+    local vault_file=".config/vault/tokens.env"
+
+    mkdir -p "${vault_dir}"
+    chmod 700 "${vault_dir}"
+
+    _terminal_msg normal "==> Enter API Tokens (input is hidden; press Enter to skip any):"
+    read -rsp "  1. Cloudflare API Token: " cf_token && echo ""
+    read -rsp "  2. GitHub Personal Access Token (PAT): " gh_token && echo ""
+    read -rsp "  3. Firecrawl API Key (fc-...): " fc_token && echo ""
+    read -rsp "  4. Jikida API Key (jk_live_...): " jk_token && echo ""
+    read -rsp "  5. AWS Access Key ID: " aws_ak && echo ""
+    read -rsp "  6. AWS Secret Access Key: " aws_sk && echo ""
+    read -rp  "  7. AWS Default Region [us-east-1]: " aws_reg
+    aws_reg="${aws_reg:-us-east-1}"
+
+    # Write tokens to a restricted 0600 file (never written permanently to mcp.json)
+    umask 077
+    cat << EOF > "${vault_file}"
+CF_API_TOKEN='${cf_token}'
+GH_PAT='${gh_token}'
+FC_API_KEY='${fc_token}'
+JK_API_KEY='${jk_token}'
+AWS_KEY_ID='${aws_ak}'
+AWS_SECRET_KEY='${aws_sk}'
+AWS_REGION_VAL='${aws_reg}'
+EOF
+    chmod 600 "${vault_file}"
+
+    echo "==> Pre-caching MCP server packages..."
+    if command -v npm >/dev/null 2>&1; then
+        npx -y mcp-remote --version >/dev/null 2>&1 || true
+        npx -y firecrawl-mcp --help >/dev/null 2>&1 || true
+        npx -y @jikida/mcp --help >/dev/null 2>&1 || true
+        echo "    [OK] Cached Node MCP packages (Cloudflare remote bridge, Firecrawl, Jikida)"
+    else
+        echo "    [WARN] 'npm/npx' not found. Install Node.js for Cloudflare, Firecrawl, and Jikida."
+    fi
+
+    if command -v uvx >/dev/null 2>&1; then
+        uvx awslabs.aws-api-mcp-server@latest --help >/dev/null 2>&1 || true
+        echo "    [OK] Cached AWS MCP package (awslabs.aws-api-mcp-server)"
+    else
+        echo "    [WARN] 'uvx' not found. Install 'uv' for AWS MCP server."
+    fi
+
+    if command -v podman >/dev/null 2>&1; then
+        podman pull -q ghcr.io/github/github-mcp-server >/dev/null 2>&1 && \
+            echo "    [OK] Pulled GitHub MCP container (podman)"
+    elif command -v docker >/dev/null 2>&1; then
+        docker pull -q ghcr.io/github/github-mcp-server >/dev/null 2>&1 && \
+            echo "    [OK] Pulled GitHub MCP container (docker)"
+    else
+        echo "    [WARN] Neither 'podman' nor 'docker' found for GitHub MCP server."
+    fi
+
+    echo "✅ Installation & vault setup complete (${vault_file})."
+}
+
+
+# fix .ssh and workspace permission
+workspacehardenpermission() {
+    local current_user="${USER:-$(id -un)}"
+    local home_dir="${HOME}"
+    local ssh_dir="${HOME}/.ssh"
+    local ws_dir="${HOME}/workspace"
+
+    _terminal_msg normal "Attempting to standardize and harden permissions for '${current_user}' (root retains full access)..."
+
+    # 1. Harden Home Directory (~) top-level only (0700)
+    # Note: Do NOT run -R on ~ to avoid breaking desktop/container runtimes in ~/.local or ~/.config
+    if [[ -d "${home_dir}" ]]; then
+        _terminal_msg normal "Locking top-level home directory ${home_dir} to 0700..."
+        command -v setfacl >/dev/null 2>&1 && setfacl -b "${home_dir}" 2>/dev/null || true
+        chmod 0700 "${home_dir}"
+    fi
+
+    # 2. Harden ~/.ssh
+    if [[ -d "${ssh_dir}" ]]; then
+        _terminal_msg normal "Hardening ${ssh_dir}..."
+        chown -R "${current_user}:${current_user}" "${ssh_dir}" 2>/dev/null || true
+        command -v setfacl >/dev/null 2>&1 && setfacl -Rb "${ssh_dir}" 2>/dev/null || true
+
+        find "${ssh_dir}" -type d -exec chmod 0700 {} +
+        find "${ssh_dir}" -type f -exec chmod 0600 {} +
+
+        command -v restorecon >/dev/null 2>&1 && restorecon -RF "${ssh_dir}" 2>/dev/null || true
+    else
+        _terminal_msg error "No .ssh folder found at ${ssh_dir}"
+    fi
+
+    # 3. Harden ~/workspace
+    if [[ -d "${ws_dir}" ]]; then
+        _terminal_msg normal "Hardening ${ws_dir}..."
+        chown -R "${current_user}:${current_user}" "${ws_dir}" 2>/dev/null || true
+        command -v setfacl >/dev/null 2>&1 && setfacl -Rb "${ws_dir}" 2>/dev/null || true
+
+        find "${ws_dir}" -type d -exec chmod 0700 {} +
+        find "${ws_dir}" -type f -exec chmod 0600 {} +
+        find "${ws_dir}" -type f -name "*.sh" -exec chmod 0700 {} +
+
+        # Preserve executable bit (0700) for files tracked as 100755 in Git repositories
+        while IFS= read -r -d '' git_dir; do
+            local repo_dir="${git_dir%/.git}"
+            git -C "${repo_dir}" ls-files -s 2>/dev/null | awk '$1 == "100755" {print $4}' | while IFS= read -r exec_file; do
+                [[ -f "${repo_dir}/${exec_file}" ]] && chmod 0700 "${repo_dir}/${exec_file}"
+            done
+        done < <(find "${ws_dir}" -maxdepth 3 -type d -name ".git" -print0)
+    else
+        _terminal_msg error "No workspace folder found at ${ws_dir}"
+    fi
+
+    # 4. Verification Audit
+    _terminal_msg normal "Running permission compliance verification..."
+    local violations=0
+
+    # Verify home top-level is strictly 700
+    local home_perm
+    home_perm="$(stat -c '%a' "${home_dir}" 2>/dev/null || true)"
+    if [[ "${home_perm}" != "700" ]]; then
+        _terminal_msg error "Audit failed: ${home_dir} has mode ${home_perm} (expected 700)"
+        ((violations++))
+    fi
+
+    # Check for any files/dirs in ~/.ssh or ~/workspace accessible by group or others (perm /077)
+    local bad_paths
+    bad_paths="$(find "${ssh_dir}" "${ws_dir}" -maxdepth 5 -perm /077 2>/dev/null || true)"
+    if [[ -n "${bad_paths}" ]]; then
+        _terminal_msg error "Audit failed: Found items with group/other permissions:"
+        echo "${bad_paths}"
+        ((violations++))
+    fi
+
+    if [[ ${violations} -eq 0 ]]; then
+        _terminal_msg normal "Verification passed: ~ (0700), ~/.ssh, and ~/workspace are locked strictly to '${current_user}' and root."
+    else
+        return 1
+    fi
+}
+
+
+# Harden writable paths
+workspacehardentemppaths() {
+    local dropin_dir="/etc/systemd/system/tmp.mount.d"
+    local dropin_file="${dropin_dir}/noexec.conf"
+    local fstab_file="/etc/fstab"
+    local backup_file="/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
+    local targets=("/tmp" "/var/tmp" "/dev/shm")
+
+    echo "=================================================================="
+    echo "==> PRE-VERIFICATION: Current Mount State"
+    echo "=================================================================="
+    local p
+    for p in "${targets[@]}" "/run/user/$(id -u)"; do
+        printf "  %-16s -> %s\n" "$p" "$(findmnt -no TARGET,FSTYPE,OPTIONS -T "$p")"
+    done
+    echo ""
+
+    # 1. Backup /etc/fstab before making any changes
+    echo "==> 1. Backing up ${fstab_file} to ${backup_file}..."
+    sudo cp -p "${fstab_file}" "${backup_file}"
+
+    # 2. Harden /tmp via systemd drop-in (preserves Secureblue usrquota & seclabel)
+    echo "==> 2. Configuring systemd drop-in for /tmp (${dropin_file})..."
+    sudo mkdir -p "${dropin_dir}"
+    cat << 'EOF' | sudo tee "${dropin_file}" >/dev/null
+[Mount]
+Options=mode=1777,strictatime,nosuid,nodev,noexec,size=3980964k,nr_inodes=1048576,inode64,usrquota
+EOF
+
+    # 3. Idempotently add /dev/shm and /var/tmp entries to /etc/fstab
+    echo "==> 3. Updating ${fstab_file} for /dev/shm and /var/tmp..."
+    if ! grep -Eq '^[[:space:]]*tmpfs[[:space:]]+/dev/shm[[:space:]]+' "${fstab_file}"; then
+        echo "tmpfs     /dev/shm  tmpfs  rw,nosuid,nodev,noexec,seclabel,inode64,usrquota 0 0" | sudo tee -a "${fstab_file}" >/dev/null
+        echo "    [ADDED] /dev/shm entry"
+    else
+        echo "    [SKIP]  /dev/shm entry already exists in ${fstab_file}"
+    fi
+
+    if ! grep -Eq '^[[:space:]]*/var/tmp[[:space:]]+/var/tmp[[:space:]]+' "${fstab_file}"; then
+        echo "/var/tmp  /var/tmp  none   bind,nosuid,nodev,noexec                         0 0" | sudo tee -a "${fstab_file}" >/dev/null
+        echo "    [ADDED] /var/tmp bind-mount entry"
+    else
+        echo "    [SKIP]  /var/tmp entry already exists in ${fstab_file}"
+    fi
+
+    # 4. Reload systemd and apply mounts immediately
+    echo "==> 4. Reloading systemd daemon and remounting targets..."
+    sudo systemctl daemon-reload
+    sudo mount -o remount /tmp
+    sudo mount -o remount /dev/shm
+    sudo mount -a
+
+    echo ""
+    echo "=================================================================="
+    echo "==> POST-VERIFICATION: Mount Flags & Execution Block Test"
+    echo "=================================================================="
+    local failures=0
+    local test_bin=""
+
+    for p in "${targets[@]}"; do
+        local opts
+        opts="$(findmnt -no OPTIONS -T "$p")"
+        printf "  %-16s -> %s\n" "$p" "$(findmnt -no TARGET,FSTYPE,OPTIONS -T "$p")"
+
+        # Check 1: Verify 'noexec', 'nosuid', and 'nodev' flags are present
+        if [[ ",${opts}," != *",noexec,"* ]] || [[ ",${opts}," != *",nosuid,"* ]] || [[ ",${opts}," != *",nodev,"* ]]; then
+            echo "    [FAIL] Missing required hardening flags (noexec,nosuid,nodev) on ${p}" >&2
+            ((failures++))
+        fi
+
+        # Check 2: Active execution test (copy /usr/bin/true and attempt execution)
+        test_bin="${p}/.noexec_probe_$$"
+        if cp /usr/bin/true "${test_bin}" 2>/dev/null; then
+            chmod 0700 "${test_bin}" 2>/dev/null || true
+            if "${test_bin}" 2>/dev/null; then
+                echo "    [FAIL] Binary execution SUCCEEDED on ${p} (expected Permission denied)" >&2
+                ((failures++))
+            else
+                echo "    [PASS] Active execution probe blocked on ${p} (exit code: $?)"
+            fi
+            rm -f "${test_bin}"
+        else
+            echo "    [WARN] Could not copy test binary to ${p} to run active probe" >&2
+        fi
+    done
+
+    echo ""
+    if [[ ${failures} -eq 0 ]]; then
+        echo "✅ POST-VERIFICATION PASSED: /tmp, /var/tmp, and /dev/shm are hardened with noexec,nosuid,nodev."
+    else
+        echo "❌ POST-VERIFICATION FAILED (${failures} issue(s) detected). Backup available at ${backup_file}." >&2
+        return 1
+    fi
+}
+
+workspacehardentemppath_switch() {
+    case "${1:-}" in
+        on)
+            if run0 mount -o remount,exec /tmp && run0 mount -o bind,remount,exec /var/tmp; then
+                _terminal_msg warning "Temporarily enabled 'exec' on /tmp and /var/tmp (run 'workspacehardentemppath_switch off' when done)."
+            else
+                _terminal_msg error "Failed to enable 'exec' on /tmp and /var/tmp."
+                return 1
+            fi
+            ;;
+        off)
+            if run0 mount -o remount,noexec /tmp && run0 mount -o bind,remount,noexec /var/tmp; then
+                _terminal_msg success "Restored 'noexec' on /tmp and /var/tmp."
+            else
+                _terminal_msg error "Failed to restore 'noexec' on /tmp and /var/tmp."
+                return 1
+            fi
+            ;;
+        *)
+            _terminal_msg normal "Usage: workspacehardentemppath_switch [on|off]"
+            ;;
+    esac
+}
+
+# Mistral fix
 
 mistralfix() {
     local rc
