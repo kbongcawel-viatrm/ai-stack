@@ -4076,7 +4076,7 @@ bashconfigupdate() {
 
     # 9. Cleaning up session
     _terminal_msg normal "Cleaning up sessions"
-    run0 workspacekill
+    workspacekill
     _terminal_msg success "Session closed. Restarting terminal."
    
     # 10. Restart interactive Bash
