@@ -1317,6 +1317,81 @@ workspacehardentemppath_switch() {
     return 0
 }
 
+#verify post reboot
+
+workspaceverifytemppaths() {
+    local p target fstype options flag
+    local failures=0
+    local mount_failed=0
+
+    _terminal_msg normal "Verifying temporary filesystem security after boot."
+
+    for p in /tmp /dev/shm; do
+        target=""
+        fstype=""
+        options=""
+
+        # Verify that the path is an actual mount point.
+        if ! findmnt --mountpoint "$p" >/dev/null 2>&1; then
+            _terminal_msg error "${p} is not a separate mount point."
+            failures=$((failures + 1))
+            continue
+        fi
+
+        # Retrieve mount target and filesystem type.
+        if ! read -r target fstype < <(
+            findmnt -nro TARGET,FSTYPE --mountpoint "$p" 2>/dev/null
+        ); then
+            _terminal_msg error "Cannot inspect ${p}."
+            failures=$((failures + 1))
+            continue
+        fi
+
+        if [[ "$target" != "$p" || "$fstype" != "tmpfs" ]]; then
+            _terminal_msg error "${p} is not a dedicated tmpfs mount."
+            failures=$((failures + 1))
+            continue
+        fi
+
+        # Retrieve active mount options.
+        if ! options="$(findmnt -nro OPTIONS --mountpoint "$p" 2>/dev/null)"; then
+            _terminal_msg error "Cannot read mount options for ${p}."
+            failures=$((failures + 1))
+            continue
+        fi
+
+        # Verify required security flags.
+        mount_failed=0
+
+        for flag in nosuid nodev noexec; do
+            case ",${options}," in
+                *,"${flag}",*)
+                    ;;
+                *)
+                    _terminal_msg error "${p} is missing ${flag}."
+                    failures=$((failures + 1))
+                    mount_failed=1
+                    ;;
+            esac
+        done
+
+        if (( mount_failed == 0 )); then
+            _terminal_msg success "${p}: all security flags active."
+        fi
+
+        printf '  Filesystem: %s\n' "$fstype"
+        printf '  Target:     %s\n' "$target"
+        printf '  Options:    %s\n' "$options"
+    done
+
+    if (( failures > 0 )); then
+        _terminal_msg error "Post-boot temporary filesystem validation failed (${failures} issue(s))."
+        return 1
+    fi
+
+    _terminal_msg success "Both temporary filesystems passed post-boot validation."
+    return 0
+}
 
 # Mistral fix
 
