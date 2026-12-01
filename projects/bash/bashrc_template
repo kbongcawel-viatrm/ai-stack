@@ -3593,8 +3593,8 @@ podimagepull() {
         _terminal_msg error "Failed to add trust for $registry (exit code: $exit_code) ⚠️ "
         return "$exit_code"
     fi
-    
-    
+
+
 
 }
 
@@ -4016,7 +4016,7 @@ podmanexportlogs() {
     local CONTAINER="$1"
     local DEST="${2:-.}"
     local SRC_PATH="/var/log/suricata/"
-     
+
     _terminal_line normal
     _terminal_msg normal "Fetching logs from '$CONTAINER'..."
 
@@ -4025,10 +4025,10 @@ podmanexportlogs() {
         givemespace
         _terminal_line success
         _terminal_msg success "Successfully copied suricata logs to: $(realpath "$DEST")"
-        
-        # Give ownership to nonroot users  
-        local TARGET_DIR="${DEST%/}/suricata"  
-       
+
+        # Give ownership to nonroot users
+        local TARGET_DIR="${DEST%/}/suricata"
+
         if [ -d "$TARGET_DIR" ]; then
            _terminal_msg normal "Adjusting permissions for $TARGET_DIR..."
            chmod 775 -R "$TARGET_DIR"
