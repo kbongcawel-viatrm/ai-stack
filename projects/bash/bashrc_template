@@ -13,18 +13,28 @@ done
 unset dir
 
 # User specific aliases and functions
-if [ -d ~/.bashrc.d ]; then
-    for rc in ~/.bashrc.d/*; do
-        if [ -f "$rc" ]; then
+# Drop-ins are executable shell code: accept only user-owned, non-symlinked
+# files in a user-owned directory that is not writable by group/other.
+if [[ -d "$HOME/.bashrc.d" && ! -L "$HOME/.bashrc.d" ]]; then
+    dir_owner="$(stat -c '%u' -- "$HOME/.bashrc.d" 2>/dev/null)"
+    dir_mode="$(stat -c '%a' -- "$HOME/.bashrc.d" 2>/dev/null)"
+    if [[ "$dir_owner" == "$EUID" && "$dir_mode" =~ ^[0-7]{3,4}$ ]] &&
+       (( (8#$dir_mode & 022) == 0 )); then
+        for rc in "$HOME/.bashrc.d"/*.bash "$HOME/.bashrc.d"/*.sh; do
+            [[ -f "$rc" && ! -L "$rc" ]] || continue
+            [[ "$(stat -c '%u' -- "$rc" 2>/dev/null)" == "$EUID" ]] || continue
+            perms="$(stat -c '%a' -- "$rc" 2>/dev/null)" || continue
+            [[ "$perms" =~ ^[0-7]{3,4}$ ]] || continue
+            (( (8#$perms & 022) == 0 )) || continue
             . "$rc"
-        fi
-    done
+        done
+    else
+        printf 'Warning: refusing insecure ~/.bashrc.d directory.\n' >&2
+    fi
 fi
-# Unset commands here
-unset rc
+unset rc perms dir_owner dir_mode
 unset DEBUGINFOD_URLS
-unset SSH_AUTH_SOCK
-unset P11_KIT_SERVER_ADDRESS
+# Preserve externally managed SSH-agent and PKCS#11 environment variables.
 
 #  GLOBAL FUNCTIONS ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 #  Display file contents directly in the terminal
@@ -86,11 +96,20 @@ run_with_loader() {
     local label="${1:-Running}"
     shift
     local bar_width=15 progress=0 pid exit_code=0 had_monitor=0 cursor_hidden=0
-    local i filled empty bar full_bar
+    local i filled empty bar full_bar log_file last_error
 
     (( $# > 0 )) || {
         printf 'Usage: run_with_loader "label" command [arguments...]\n' >&2
         return 2
+    }
+
+    log_file="$(mktemp "${TMPDIR:-/tmp}/bash-loader.XXXXXX")" || {
+        printf 'Unable to create private command log.\n' >&2
+        return 1
+    }
+    chmod 600 "$log_file" || {
+        rm -f -- "$log_file"
+        return 1
     }
 
     case "$-" in
@@ -98,7 +117,7 @@ run_with_loader() {
     esac
 
     {
-        KIMCTL_QUIET=1 "$@" </dev/null >/dev/null 2>&1 &
+        KIMCTL_QUIET=1 "$@" </dev/null >"$log_file" 2>&1 &
         pid=$!
     } 2>/dev/null
 
@@ -129,8 +148,28 @@ run_with_loader() {
         for ((i=0; i<bar_width; i++)); do full_bar+="🟩"; done
         printf '\r[ %s 100%% progress ]\n' "$full_bar"
     else
-        printf '\nFailed (exit code: %d)\n' "$exit_code"
+        printf '\n'
+        last_error="$(
+            grep -Ei '(^|[[:space:]])(error|fatal|failed|failure|denied|exception)(:|[[:space:]]|$)' "$log_file" |
+                tail -n 1
+        )"
+        if [[ -z "$last_error" ]]; then
+            last_error="$(awk 'NF { line=$0 } END { print line }' "$log_file")"
+        fi
+        _terminal_msg error "Command failed (exit code: ${exit_code})."
+        if [[ -n "$last_error" ]]; then
+            _terminal_msg error "Last error: ${last_error}"
+        else
+            _terminal_msg warning "The command produced no captured diagnostic output."
+        fi
+        if [[ -s "$log_file" ]]; then
+            _terminal_line warning
+            printf 'Recent command output (last 10 lines):\n' >&2
+            tail -n 10 -- "$log_file" >&2
+        fi
     fi
+
+    rm -f -- "$log_file"
     return "$exit_code"
 }
 
@@ -184,12 +223,7 @@ shopt -s histappend 2>/dev/null
 
 # Automatically log out of the shell session after 10 minutes of inactivity (600 seconds)
 # ALIAS     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-# Protect custom privileged-command wrappers against runtime redefinition.
-for fn in run0 sudo; do
-    if declare -F "$fn" >/dev/null 2>&1; then
-        readonly -f "$fn"
-    fi
-done
+# Do not make system-provided privilege wrappers readonly.
 
 # FUNCTIONS ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 
@@ -223,35 +257,41 @@ getpath() {
 }
 
 # download nvm node and npm
-getnvm(){
-  _terminal_msg normal '🚀 Downloading latest NVM.'
+getnvm() {
+    local nvm_dir="${XDG_CONFIG_HOME:-$HOME/.nvm}" latest_tag
+    command -v git >/dev/null 2>&1 || {
+        _terminal_msg error "git is required to install NVM."
+        return 127
+    }
 
-  local latest_tag
-  latest_tag=$(curl -fsSL https://github.com | grep -Po '"tag_name": "\K.*?(?=")') || return $?
+    _terminal_msg normal "Installing/updating NVM from the official repository."
+    if [[ -d "$nvm_dir/.git" ]]; then
+        git -C "$nvm_dir" fetch --tags --prune origin || return $?
+        latest_tag="$(git -C "$nvm_dir" tag --list 'v*' --sort=-version:refname | head -n 1)"
+        [[ -n "$latest_tag" ]] || {
+            _terminal_msg error "Could not determine an NVM release tag."
+            return 1
+        }
+        git -C "$nvm_dir" checkout --detach "$latest_tag" || return $?
+    elif [[ ! -e "$nvm_dir" ]]; then
+        git clone --depth 1 https://github.com/nvm-sh/nvm.git "$nvm_dir" || return $?
+    else
+        _terminal_msg error "Refusing to overwrite existing non-NVM path: $nvm_dir"
+        return 1
+    fi
 
-  run_with_loader "Running" bash -o pipefail -c "curl -fsSL \"https://githubusercontent.com{latest_tag}/install.sh\" | bash" || return $?
+    export NVM_DIR="$nvm_dir"
+    [[ -s "$NVM_DIR/nvm.sh" ]] && . "$NVM_DIR/nvm.sh"
+    [[ -s "$NVM_DIR/bash_completion" ]] && . "$NVM_DIR/bash_completion"
+    command -v nvm >/dev/null 2>&1 || {
+        _terminal_msg error "NVM did not load correctly."
+        return 1
+    }
 
-  export NVM_DIR="${XDG_CONFIG_HOME:-$HOME}/.nvm"
-  [ -d "$HOME/.nvm" ] && export NVM_DIR="$HOME/.nvm"
-  [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-  [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
-
-  run_with_loader "Running" nvm install --lts || return $?
-
-  givemespace
-  _terminal_msg success '🚀 Finished downloading'
-  givemespace
-  _terminal_msg normal '📦 Rebuilding workspace.'
-  run_with_loader "Running" npm rebuild || return $?
-  _terminal_msg success '🚀 Finished rebuilding'
-  givemespace
-  _terminal_msg normal '   Fetching versions...'
-  givemespace
-  _terminal_msg normal "🟢 nvm: $(nvm -v)"
-  _terminal_msg normal "🟢 node: $(node -v)"
-  _terminal_msg normal "🟢 npm: $(npm -v)"
-  givemespace
-
+    run_with_loader "Installing latest Node.js LTS" nvm install --lts || return $?
+    _terminal_msg success "NVM: $(nvm --version)"
+    _terminal_msg success "Node: $(node --version)"
+    _terminal_msg success "npm: $(npm --version)"
 }
 
 workspaceconfigcheck() {
@@ -271,14 +311,14 @@ workspaceconfigcheck() {
 # Source .bashrc
 bashconfigsource(){
 _terminal_msg normal "Loading bash configuration"
-source /var/home/kbongcawel/.bashrc
+source "$HOME/.bashrc"
 _terminal_msg success "Done"
 exec bash
 }
 
 # Workspace navigator
 workspace() {
-    local target_dir="/var/home/kbongcawel/workspace"
+    local target_dir="${WORKSPACE:-$HOME/workspace}"
     local item choice keyword selected_folder choice_num i
     local -a folders=() matches=()
 
@@ -732,35 +772,204 @@ clinemcpsetup() {
     printf 'Start Cline from this shell so it inherits the exported variables.\n'
 }
 
+# Retrieve MCP credentials from HashiCorp Vault KV v2 into this shell.
+# Child processes launched from this shell inherit the exported variables.
+# Requires an existing Vault CLI login; no Vault token is stored in this file.
+mcpvaultload() {
+    local vault_mount="${VAULT_MCP_KV_MOUNT:-secret}"
+    local vault_path="${VAULT_MCP_SECRET_PATH:-mcp/servers}"
+    local vault_json="" value=""
+
+    command -v vault >/dev/null 2>&1 || {
+        _terminal_msg error "HashiCorp Vault CLI is not installed."
+        return 127
+    }
+    command -v jq >/dev/null 2>&1 || {
+        _terminal_msg error "jq is required to read Vault KV data."
+        return 127
+    }
+    [[ -n "${VAULT_ADDR:-}" ]] || {
+        _terminal_msg error "VAULT_ADDR is not configured."
+        return 2
+    }
+    vault token lookup >/dev/null 2>&1 || {
+        _terminal_msg error "Vault authentication is missing or expired. Authenticate with Vault first."
+        return 2
+    }
+
+    # Clear stale values first, so removed or unavailable Vault keys cannot
+    # leave an old credential silently active in this shell.
+    mcpvaultunload >/dev/null 2>&1
+
+    vault_json="$(vault kv get -format=json -mount="$vault_mount" "$vault_path" 2>/dev/null)" || {
+        _terminal_msg error "Could not read MCP credentials from Vault path ${vault_mount}/${vault_path}."
+        return 1
+    }
+    jq -e '.data.data | type == "object"' <<<"$vault_json" >/dev/null || {
+        unset vault_json
+        _terminal_msg error "Vault returned an unexpected KV v2 response."
+        return 1
+    }
+
+    value="$(jq -r '.data.data.CF_API_TOKEN // empty' <<<"$vault_json")"
+    if [[ -n "$value" ]]; then
+        export CF_TOK="$value" CF_API_TOKEN="$value"
+    fi
+    value="$(jq -r '.data.data.GH_PAT // empty' <<<"$vault_json")"
+    [[ -z "$value" ]] || export GH_PAT="$value"
+    value="$(jq -r '.data.data.FC_API_KEY // empty' <<<"$vault_json")"
+    if [[ -n "$value" ]]; then
+        export FIRECRAWL_TOKEN="$value" FIRECRAWL_API_KEY="$value"
+    fi
+    value="$(jq -r '.data.data.JK_API_KEY // empty' <<<"$vault_json")"
+    if [[ -n "$value" ]]; then
+        export JIKIDA_API_KEY="$value" JIKIDA_API_TOKEN="$value"
+    fi
+    value="$(jq -r '.data.data.AWS_KEY_ID // empty' <<<"$vault_json")"
+    [[ -z "$value" ]] || export AWS_ACCESS_KEY_ID="$value"
+    value="$(jq -r '.data.data.AWS_SECRET_KEY // empty' <<<"$vault_json")"
+    [[ -z "$value" ]] || export AWS_SECRET_ACCESS_KEY="$value"
+    value="$(jq -r '.data.data.AWS_REGION_VAL // empty' <<<"$vault_json")"
+    [[ -z "$value" ]] || export AWS_DEFAULT_REGION="$value"
+
+    unset value vault_json
+    _terminal_msg success "MCP credentials loaded from Vault into the current shell."
+}
+
+mcpvaultunload() {
+    unset CF_TOK CF_API_TOKEN GH_PAT FIRECRAWL_TOKEN FIRECRAWL_API_KEY
+    unset JIKIDA_API_KEY JIKIDA_API_TOKEN
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+    _terminal_msg success "MCP credentials removed from the current shell environment."
+}
+
 install_mcp_servers() {
-    local vault_dir="${HOME}/.config/vault"
-    local vault_file=".config/vault/tokens.env"
+    local vault_mount="${VAULT_MCP_KV_MOUNT:-secret}"
+    local vault_path="${VAULT_MCP_SECRET_PATH:-mcp/servers}"
+    local vault_json="" payload=""
+    local cf_token="" gh_token="" fc_token="" jk_token=""
+    local aws_ak="" aws_sk="" aws_reg="us-east-1"
+    local new_value=""
 
-    mkdir -p "${vault_dir}"
-    chmod 700 "${vault_dir}"
+    command -v vault >/dev/null 2>&1 || {
+        _terminal_msg error "HashiCorp Vault CLI is required. Install Vault before continuing."
+        return 127
+    }
+    command -v jq >/dev/null 2>&1 || {
+        _terminal_msg error "jq is required to serialize credentials."
+        return 127
+    }
+    [[ -n "${VAULT_ADDR:-}" ]] || {
+        _terminal_msg error "VAULT_ADDR is not configured."
+        return 2
+    }
+    vault token lookup >/dev/null 2>&1 || {
+        _terminal_msg error "Vault authentication is missing or expired. Authenticate with Vault first."
+        return 2
+    }
 
-    _terminal_msg normal "==> Enter API Tokens (input is hidden; press Enter to skip any):"
-    read -rsp "  1. Cloudflare API Token: " cf_token && echo ""
-    read -rsp "  2. GitHub Personal Access Token (PAT): " gh_token && echo ""
-    read -rsp "  3. Firecrawl API Key (fc-...): " fc_token && echo ""
-    read -rsp "  4. Jikida API Key (jk_live_...): " jk_token && echo ""
-    read -rsp "  5. AWS Access Key ID: " aws_ak && echo ""
-    read -rsp "  6. AWS Secret Access Key: " aws_sk && echo ""
-    read -rp  "  7. AWS Default Region [us-east-1]: " aws_reg
+    # Verify that the selected secrets engine is KV v2.
+    vault_json="$(vault secrets list -format=json 2>/dev/null)" || {
+        _terminal_msg error "Unable to list Vault secrets engines; check your token permissions."
+        return 1
+    }
+    if ! jq -e --arg mount "${vault_mount}/" '.[$mount].type == "kv" and .[$mount].options.version == "2"' \
+        <<<"$vault_json" >/dev/null; then
+        unset vault_json
+        _terminal_msg error "Vault mount '${vault_mount}/' is not an accessible KV v2 engine."
+        _terminal_msg warning "Configure a KV v2 mount and suitable policy before running this function."
+        return 1
+    fi
+    unset vault_json
+
+    # Existing values are retained when the user presses Enter.
+    if vault_json="$(vault kv get -format=json -mount="$vault_mount" "$vault_path" 2>/dev/null)"; then
+        jq -e '.data.data | type == "object"' <<<"$vault_json" >/dev/null || {
+            unset vault_json
+            _terminal_msg error "Existing Vault secret has an invalid structure."
+            return 1
+        }
+        cf_token="$(jq -r '.data.data.CF_API_TOKEN // empty' <<<"$vault_json")"
+        gh_token="$(jq -r '.data.data.GH_PAT // empty' <<<"$vault_json")"
+        fc_token="$(jq -r '.data.data.FC_API_KEY // empty' <<<"$vault_json")"
+        jk_token="$(jq -r '.data.data.JK_API_KEY // empty' <<<"$vault_json")"
+        aws_ak="$(jq -r '.data.data.AWS_KEY_ID // empty' <<<"$vault_json")"
+        aws_sk="$(jq -r '.data.data.AWS_SECRET_KEY // empty' <<<"$vault_json")"
+        aws_reg="$(jq -r '.data.data.AWS_REGION_VAL // "us-east-1"' <<<"$vault_json")"
+    fi
+    unset vault_json
+
+    _terminal_msg normal "==> Enter API credentials (hidden input; Enter keeps the existing Vault value):"
+    read -r -s -p "  1. Cloudflare API Token: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || cf_token="$new_value"; unset new_value
+    read -r -s -p "  2. GitHub Personal Access Token: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || gh_token="$new_value"; unset new_value
+    read -r -s -p "  3. Firecrawl API Key: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || fc_token="$new_value"; unset new_value
+    read -r -s -p "  4. Jikida API Key: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || jk_token="$new_value"; unset new_value
+    read -r -s -p "  5. AWS Access Key ID: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || aws_ak="$new_value"; unset new_value
+    read -r -s -p "  6. AWS Secret Access Key: " new_value || return 1
+    printf '\n'; [[ -z "$new_value" ]] || aws_sk="$new_value"; unset new_value
+    read -r -p "  7. AWS Default Region [${aws_reg:-us-east-1}]: " new_value || return 1
+    [[ -z "$new_value" ]] || aws_reg="$new_value"
     aws_reg="${aws_reg:-us-east-1}"
+    unset new_value
 
-    # Write tokens to a restricted 0600 file (never written permanently to mcp.json)
-    umask 077
-    cat << EOF > "${vault_file}"
-CF_API_TOKEN='${cf_token}'
-GH_PAT='${gh_token}'
-FC_API_KEY='${fc_token}'
-JK_API_KEY='${jk_token}'
-AWS_KEY_ID='${aws_ak}'
-AWS_SECRET_KEY='${aws_sk}'
-AWS_REGION_VAL='${aws_reg}'
-EOF
-    chmod 600 "${vault_file}"
+    if [[ -z "$cf_token" && -z "$gh_token" && -z "$fc_token" &&
+          -z "$jk_token" && -z "$aws_ak" && -z "$aws_sk" ]]; then
+        _terminal_msg error "No credentials supplied; nothing was written to Vault."
+        unset cf_token gh_token fc_token jk_token aws_ak aws_sk aws_reg
+        return 2
+    fi
+    if [[ -n "$aws_ak" && -z "$aws_sk" ]] || [[ -z "$aws_ak" && -n "$aws_sk" ]]; then
+        _terminal_msg error "AWS Access Key ID and Secret Access Key must be supplied together."
+        unset cf_token gh_token fc_token jk_token aws_ak aws_sk aws_reg
+        return 2
+    fi
+
+    # JSON exists only in shell memory and is sent to Vault through stdin.
+    # No local plaintext credential file or command-line secret arguments.
+    payload="$(jq -n \
+        --arg cf "$cf_token" \
+        --arg gh "$gh_token" \
+        --arg fc "$fc_token" \
+        --arg jk "$jk_token" \
+        --arg aws_id "$aws_ak" \
+        --arg aws_secret "$aws_sk" \
+        --arg aws_region "$aws_reg" \
+        '{
+            CF_API_TOKEN: $cf,
+            GH_PAT: $gh,
+            FC_API_KEY: $fc,
+            JK_API_KEY: $jk,
+            AWS_KEY_ID: $aws_id,
+            AWS_SECRET_KEY: $aws_secret,
+            AWS_REGION_VAL: $aws_region
+        }')" || {
+        unset cf_token gh_token fc_token jk_token aws_ak aws_sk aws_reg payload
+        _terminal_msg error "Failed to serialize credentials for Vault."
+        return 1
+    }
+
+    _terminal_msg normal "Writing credentials to Vault KV v2: ${vault_mount}/${vault_path}"
+    if ! printf '%s' "$payload" | vault kv put -mount="$vault_mount" "$vault_path" - >/dev/null; then
+        unset cf_token gh_token fc_token jk_token aws_ak aws_sk aws_reg payload
+        _terminal_msg error "Vault write failed. Check Vault connectivity and create/update permissions."
+        return 1
+    fi
+
+    unset cf_token gh_token fc_token jk_token aws_ak aws_sk aws_reg payload
+    if ! mcpvaultload; then
+        _terminal_msg error "Vault write succeeded, but credential retrieval failed."
+        return 1
+    fi
+
+    _terminal_msg success "Credentials stored in Vault and exported into the current shell."
+    _terminal_msg normal "Vault location: ${vault_mount}/${vault_path}"
+    _terminal_msg normal "Child processes launched from this shell inherit exported credentials."
+    _terminal_msg normal "Use mcpvaultload in another shell to retrieve them; mcpvaultunload to clear them."
 
     echo "==> Pre-caching MCP server packages..."
     if command -v npm >/dev/null 2>&1; then
@@ -789,7 +998,7 @@ EOF
         echo "    [WARN] Neither 'podman' nor 'docker' found for GitHub MCP server."
     fi
 
-    echo "✅ Installation & vault setup complete (${vault_file})."
+    _terminal_msg success "MCP package preparation and Vault credential setup complete."
 }
 
 
@@ -876,121 +1085,138 @@ workspacehardenpermission() {
 
 # Harden writable paths
 workspacehardentemppaths() {
-    local dropin_dir="/etc/systemd/system/tmp.mount.d"
-    local dropin_file="${dropin_dir}/noexec.conf"
-    local fstab_file="/etc/fstab"
-    local backup_file="/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
-    local targets=("/tmp" "/var/tmp" "/dev/shm")
+    local unit_dir="/etc/systemd/system"
+    local p unit dropin current current_target fstype opt options tmpfile failures=0 applied=0
+    local -a targets=("/tmp" "/dev/shm") _mount_opts=()
 
-    echo "=================================================================="
-    echo "==> PRE-VERIFICATION: Current Mount State"
-    echo "=================================================================="
-    local p
-    for p in "${targets[@]}" "/run/user/$(id -u)"; do
-        printf "  %-16s -> %s\n" "$p" "$(findmnt -no TARGET,FSTYPE,OPTIONS -T "$p")"
-    done
-    echo ""
-
-    # 1. Backup /etc/fstab before making any changes
-    echo "==> 1. Backing up ${fstab_file} to ${backup_file}..."
-    sudo cp -p "${fstab_file}" "${backup_file}"
-
-    # 2. Harden /tmp via systemd drop-in (preserves Secureblue usrquota & seclabel)
-    echo "==> 2. Configuring systemd drop-in for /tmp (${dropin_file})..."
-    sudo mkdir -p "${dropin_dir}"
-    cat << 'EOF' | sudo tee "${dropin_file}" >/dev/null
-[Mount]
-Options=mode=1777,strictatime,nosuid,nodev,noexec,size=3980964k,nr_inodes=1048576,inode64,usrquota
-EOF
-
-    # 3. Idempotently add /dev/shm and /var/tmp entries to /etc/fstab
-    echo "==> 3. Updating ${fstab_file} for /dev/shm and /var/tmp..."
-    if ! grep -Eq '^[[:space:]]*tmpfs[[:space:]]+/dev/shm[[:space:]]+' "${fstab_file}"; then
-        echo "tmpfs     /dev/shm  tmpfs  rw,nosuid,nodev,noexec,seclabel,inode64,usrquota 0 0" | sudo tee -a "${fstab_file}" >/dev/null
-        echo "    [ADDED] /dev/shm entry"
-    else
-        echo "    [SKIP]  /dev/shm entry already exists in ${fstab_file}"
-    fi
-
-    if ! grep -Eq '^[[:space:]]*/var/tmp[[:space:]]+/var/tmp[[:space:]]+' "${fstab_file}"; then
-        echo "/var/tmp  /var/tmp  none   bind,nosuid,nodev,noexec                         0 0" | sudo tee -a "${fstab_file}" >/dev/null
-        echo "    [ADDED] /var/tmp bind-mount entry"
-    else
-        echo "    [SKIP]  /var/tmp entry already exists in ${fstab_file}"
-    fi
-
-    # 4. Reload systemd and apply mounts immediately
-    echo "==> 4. Reloading systemd daemon and remounting targets..."
-    sudo systemctl daemon-reload
-    sudo mount -o remount /tmp
-    sudo mount -o remount /dev/shm
-    sudo mount -a
-
-    echo ""
-    echo "=================================================================="
-    echo "==> POST-VERIFICATION: Mount Flags & Execution Block Test"
-    echo "=================================================================="
-    local failures=0
-    local test_bin=""
-
-    for p in "${targets[@]}"; do
-        local opts
-        opts="$(findmnt -no OPTIONS -T "$p")"
-        printf "  %-16s -> %s\n" "$p" "$(findmnt -no TARGET,FSTYPE,OPTIONS -T "$p")"
-
-        # Check 1: Verify 'noexec', 'nosuid', and 'nodev' flags are present
-        if [[ ",${opts}," != *",noexec,"* ]] || [[ ",${opts}," != *",nosuid,"* ]] || [[ ",${opts}," != *",nodev,"* ]]; then
-            echo "    [FAIL] Missing required hardening flags (noexec,nosuid,nodev) on ${p}" >&2
-            ((failures++))
-        fi
-
-        # Check 2: Active execution test (copy /usr/bin/true and attempt execution)
-        test_bin="${p}/.noexec_probe_$$"
-        if cp /usr/bin/true "${test_bin}" 2>/dev/null; then
-            chmod 0700 "${test_bin}" 2>/dev/null || true
-            if "${test_bin}" 2>/dev/null; then
-                echo "    [FAIL] Binary execution SUCCEEDED on ${p} (expected Permission denied)" >&2
-                ((failures++))
-            else
-                echo "    [PASS] Active execution probe blocked on ${p} (exit code: $?)"
-            fi
-            rm -f "${test_bin}"
-        else
-            echo "    [WARN] Could not copy test binary to ${p} to run active probe" >&2
-        fi
-    done
-
-    echo ""
-    if [[ ${failures} -eq 0 ]]; then
-        echo "✅ POST-VERIFICATION PASSED: /tmp, /var/tmp, and /dev/shm are hardened with noexec,nosuid,nodev."
-    else
-        echo "❌ POST-VERIFICATION FAILED (${failures} issue(s) detected). Backup available at ${backup_file}." >&2
+    if (( EUID != 0 )); then
+        _terminal_msg error "Run this function with sudo/root privileges."
         return 1
     fi
+
+    _terminal_msg normal "Hardening supported temporary tmpfs mounts."
+    _terminal_msg normal "No /etc/fstab changes will be made."
+    _terminal_msg warning "Only /tmp and /dev/shm are considered; /var/tmp is intentionally unchanged."
+
+    for p in "${targets[@]}"; do
+        # Never remount a parent filesystem when the path is only a directory.
+        read -r current_target fstype current < <(findmnt -nro TARGET,FSTYPE,OPTIONS -T "$p" 2>/dev/null) || {
+            _terminal_msg warning "Cannot inspect ${p}; skipping."
+            continue
+        }
+        if [[ "$current_target" != "$p" || "$fstype" != "tmpfs" ]]; then
+            _terminal_msg warning "${p} is not a dedicated tmpfs mount (target=${current_target:-unknown}, type=${fstype:-unknown}); skipping."
+            continue
+        fi
+
+        unit="$(systemd-escape --path --suffix=mount "$p")"
+        dropin="${unit_dir}/${unit}.d/10-hardening.conf"
+
+        # Preserve current mount options (including size, quota and SELinux
+        # labels), while removing permissive counterparts and enforcing flags.
+        options=""
+        IFS=',' read -r -a _mount_opts <<< "$current"
+        for opt in "${_mount_opts[@]}"; do
+            case "$opt" in
+                exec|suid|dev) continue ;;
+                *) options+="${options:+,}${opt}" ;;
+            esac
+        done
+        options+=",nosuid,nodev,noexec"
+
+        install -d -o root -g root -m 0755 "${unit_dir}/${unit}.d" || return 1
+        tmpfile="$(mktemp "${dropin}.XXXXXX")" || return 1
+        {
+            printf '[Mount]\n'
+            printf 'Options=%s\n' "$options"
+        } > "$tmpfile" || {
+            rm -f -- "$tmpfile"
+            return 1
+        }
+        chown root:root "$tmpfile" && chmod 0644 "$tmpfile" || {
+            rm -f -- "$tmpfile"
+            return 1
+        }
+        mv -f -- "$tmpfile" "$dropin" || {
+            rm -f -- "$tmpfile"
+            return 1
+        }
+        ((applied++))
+    done
+
+    if (( applied == 0 )); then
+        _terminal_msg warning "No dedicated /tmp or /dev/shm tmpfs mounts were found; no mount changes were made."
+        return 0
+    fi
+
+    systemctl daemon-reload || return $?
+    for p in "${targets[@]}"; do
+        # Re-check before remounting to avoid acting on a changed mount layout.
+        read -r current_target fstype < <(findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null) || continue
+        [[ "$current_target" == "$p" && "$fstype" == "tmpfs" ]] || {
+            _terminal_msg warning "Mount layout changed for ${p}; skipping remount."
+            continue
+        }
+
+        if ! mount -o remount "$p"; then
+            _terminal_msg error "Failed to remount ${p}; its drop-in will apply at the next mount."
+            ((failures++))
+            continue
+        fi
+
+        current="$(findmnt -no OPTIONS -T "$p" 2>/dev/null)" || current=""
+        _terminal_line normal
+        printf '%-12s %s\n' "$p" "$current"
+        if [[ ",${current}," != *",noexec,"* ||
+              ",${current}," != *",nosuid,"* ||
+              ",${current}," != *",nodev,"* ]]; then
+            _terminal_msg error "Required flags are not active on ${p}."
+            ((failures++))
+        else
+            _terminal_msg success "${p} has noexec,nosuid,nodev."
+        fi
+    done
+
+    if (( failures > 0 )); then
+        _terminal_msg warning "Review failed mount checks. /etc/fstab was not modified."
+        return 1
+    fi
+
+    _terminal_msg success "Temporary tmpfs hardening installed and verified."
 }
 
 workspacehardentemppath_switch() {
-    case "${1:-}" in
-        on)
-            if run0 mount -o remount,exec /tmp && run0 mount -o bind,remount,exec /var/tmp; then
-                _terminal_msg warning "Temporarily enabled 'exec' on /tmp and /var/tmp (run 'workspacehardentemppath_switch off' when done)."
-            else
-                _terminal_msg error "Failed to enable 'exec' on /tmp and /var/tmp."
-                return 1
-            fi
-            ;;
-        off)
-            if run0 mount -o remount,noexec /tmp && run0 mount -o bind,remount,noexec /var/tmp; then
-                _terminal_msg success "Restored 'noexec' on /tmp and /var/tmp."
-            else
-                _terminal_msg error "Failed to restore 'noexec' on /tmp and /var/tmp."
-                return 1
-            fi
-            ;;
+    local mode="${1:-}" p target fstype
+    case "$mode" in
+        on|off) ;;
         *)
             _terminal_msg normal "Usage: workspacehardentemppath_switch [on|off]"
+            return 2
             ;;
     esac
+
+    for p in /tmp /dev/shm; do
+        read -r target fstype < <(findmnt -nro TARGET,FSTYPE -T "$p" 2>/dev/null) || {
+            _terminal_msg warning "Cannot inspect ${p}; skipping."
+            continue
+        }
+        if [[ "$target" != "$p" || "$fstype" != "tmpfs" ]]; then
+            _terminal_msg warning "${p} is not a dedicated tmpfs mount; skipping."
+            continue
+        fi
+
+        if [[ "$mode" == "on" ]]; then
+            run0 mount -o remount,exec "$p" || return $?
+        else
+            run0 mount -o remount,noexec "$p" || return $?
+        fi
+    done
+
+    if [[ "$mode" == "on" ]]; then
+        _terminal_msg warning "Execution was temporarily enabled on eligible tmpfs mounts. Run 'workspacehardentemppath_switch off' to restore noexec."
+    else
+        _terminal_msg success "noexec restored on eligible tmpfs mounts."
+    fi
 }
 
 # Mistral fix
@@ -1134,8 +1360,17 @@ workspaceconnect() {
         return 1
     fi
 
-    eval "$agent_output" >/dev/null
-
+    # Parse only the two expected assignments emitted by ssh-agent -s.
+    if [[ "$agent_output" =~ SSH_AUTH_SOCK=([^\;[:space:]]+) ]] &&
+       [[ "$agent_output" =~ SSH_AGENT_PID=([0-9]+) ]]; then
+        SSH_AUTH_SOCK="${BASH_REMATCH[1]}"
+        [[ "$agent_output" =~ SSH_AGENT_PID=([0-9]+) ]] || return 1
+        SSH_AGENT_PID="${BASH_REMATCH[1]}"
+    else
+        _terminal_msg error "Unexpected ssh-agent startup output; refusing to evaluate it."
+        return 1
+    fi
+    export SSH_AUTH_SOCK SSH_AGENT_PID
     HOME_SECURITY_SSH_AGENT_PID="$SSH_AGENT_PID"
     HOME_SECURITY_SSH_AUTH_SOCK="$SSH_AUTH_SOCK"
 
@@ -1156,124 +1391,40 @@ workspaceconnect() {
 # Kill all ssh-agent processes owned by all users.
 
 workspacekill() {
-    local agent_pid agent_sock agent_dir
-    local remaining=0
-    local attempts=0
-    local initial_count=0
-    _terminal_msg normal "Running instances"
-    _terminal_line normal
-    _terminal_msg normal "Running agent: $(pgrep -l ssh-agent)"
-    _terminal_line normal
-    echo
-    _terminal_msg normal "Terminating all SSH agent sessions."
-
-    # 1. Terminate the dedicated workspace SSH agent
-    agent_pid="${HOME_SECURITY_SSH_AGENT_PID:-}"
-    agent_sock="${HOME_SECURITY_SSH_AUTH_SOCK:-}"
+    local agent_pid="${HOME_SECURITY_SSH_AGENT_PID:-}"
+    local agent_sock="${HOME_SECURITY_SSH_AUTH_SOCK:-}"
+    local agent_dir=""
 
     if [[ "$agent_pid" =~ ^[0-9]+$ ]] && kill -0 "$agent_pid" 2>/dev/null; then
-        _terminal_msg normal "Terminating dedicated workspace SSH agent (PID: $agent_pid)."
-
-        run0 kill -TERM "$agent_pid" 2>/dev/null || true
-        wait "$agent_pid" 2>/dev/null || true
-    fi
-
-    # 2. Discover all running SSH agent processes
-    initial_count=$(pgrep -x ssh-agent 2>/dev/null | wc -l)
-    initial_count=${initial_count//[[:space:]]/}
-
-    if (( initial_count > 0 )); then
-        _terminal_msg warning "Found $initial_count SSH agent process(es). Terminating system-wide."
-    else
-        _terminal_msg normal "No running SSH agent processes detected."
-    fi
-
-    # 3. Terminate all SSH agents, including root-owned processes
-    if (( initial_count > 0 )); then
-        if [[ "$EUID" -eq 0 ]]; then
-            pkill -TERM -x ssh-agent 2>/dev/null || true
-
-        elif command -v run0 >/dev/null 2>&1; then
-            pkill -TERM -x ssh-agent 2>/dev/null || true
-
-        else
-            _terminal_msg error "Cannot terminate system-wide SSH agents: run0 is unavailable."
+        _terminal_msg normal "Stopping dedicated workspace SSH agent (PID $agent_pid)."
+        kill -TERM "$agent_pid" 2>/dev/null || {
+            _terminal_msg warning "Could not signal dedicated SSH agent."
             return 1
-        fi
-
-        # 4. Allow agents time to terminate gracefully (2 seconds)
-        while (( attempts < 10 )); do
-            if ! pgrep -x ssh-agent >/dev/null 2>&1; then
-                break
-            fi
-
-            sleep 0.2
-            ((attempts++))
-        done
-
-        # 5. Force termination of remaining SSH agents
-        if pgrep -x ssh-agent >/dev/null 2>&1; then
-            _terminal_msg warning "Some SSH agents remain. Escalating to SIGKILL."
-
-            if [[ "$EUID" -eq 0 ]]; then
-                pkill -KILL -x ssh-agent 2>/dev/null || true
-            else
-                pkill -KILL -x ssh-agent 2>/dev/null || true
-            fi
-        fi
+        }
+    else
+        _terminal_msg normal "No tracked workspace SSH agent is running."
     fi
 
-    # 6. Verify termination
-    if pgrep -x ssh-agent >/dev/null 2>&1; then
-        remaining=$(pgrep -x ssh-agent | wc -l)
-        _terminal_msg error "Failed to terminate all SSH agents. Remaining: $remaining"
-    fi
-
-    # 7. Clean up dedicated workspace socket
     if [[ -n "$agent_sock" ]]; then
         agent_dir="$(dirname -- "$agent_sock")"
-
-        if [[ -S "$agent_sock" ]]; then
-            rm -f -- "$agent_sock" 2>/dev/null || true
-        fi
-
-        # Remove only if the directory is empty
-        if [[ -d "$agent_dir" ]]; then
-            rmdir -- "$agent_dir" 2>/dev/null || true
-        fi
+        [[ ! -S "$agent_sock" ]] || rm -f -- "$agent_sock"
+        [[ ! -d "$agent_dir" ]] || rmdir -- "$agent_dir" 2>/dev/null || :
     fi
 
-    # 8. Restore previous SSH agent environment
-    unset HOME_SECURITY_SSH_AGENT_PID
-    unset HOME_SECURITY_SSH_AUTH_SOCK
-
-    if [[ "${HOME_SECURITY_PREV_SOCK_SET:-}" == "1" ]]; then
-        export SSH_AUTH_SOCK="$HOME_SECURITY_PREV_SOCK"
+    unset HOME_SECURITY_SSH_AGENT_PID HOME_SECURITY_SSH_AUTH_SOCK
+    if [[ "${HOME_SECURITY_PREV_SOCK_SET:-}" == 1 ]]; then
+        export SSH_AUTH_SOCK="${HOME_SECURITY_PREV_SOCK}"
     else
         unset SSH_AUTH_SOCK
     fi
-
-    if [[ "${HOME_SECURITY_PREV_PID_SET:-}" == "1" ]]; then
-        export SSH_AGENT_PID="$HOME_SECURITY_PREV_PID"
+    if [[ "${HOME_SECURITY_PREV_PID_SET:-}" == 1 ]]; then
+        export SSH_AGENT_PID="${HOME_SECURITY_PREV_PID}"
     else
         unset SSH_AGENT_PID
     fi
-
-    unset HOME_SECURITY_PREV_SOCK
-    unset HOME_SECURITY_PREV_PID
-    unset HOME_SECURITY_PREV_SOCK_SET
-    unset HOME_SECURITY_PREV_PID_SET
-
-    # 9. Final status
-    if pgrep -x ssh-agent >/dev/null 2>&1; then
-        _terminal_msg error "SSH agent cleanup incomplete."
-        return 1
-    fi
-    
-    _terminal_msg success "All SSH agent processes terminated. Previous agent environment restored."
-    _terminal_msg normal "Validating running sessions"
-    echo "$SSH_AUTH_SOCK" 
-    return 0
+    unset HOME_SECURITY_PREV_SOCK HOME_SECURITY_PREV_PID
+    unset HOME_SECURITY_PREV_SOCK_SET HOME_SECURITY_PREV_PID_SET
+    _terminal_msg success "Dedicated workspace SSH agent cleanup complete; unrelated agents were left untouched."
 }
 
 
@@ -4361,7 +4512,7 @@ CONFIGURATION
         ~/workspace/ai-stack/projects/bash/bashrc_template
 
     Live configuration:
-        ~/.bashrc:q;
+        ~/.bashrc
 
 
 GUIDE
@@ -4395,76 +4546,259 @@ BASHCONFIGHELP(1)              User Commands              BASHCONFIGHELP(1)
 MANPAGE
 }
 
-# LAN
-setupenp1s0device(){
-set -euo pipefail
+# Configure and lock the two dedicated Ethernet interfaces.
+# enp1s0: persistent DHCP/automatic IPv4 + IPv6.
+# enp0s20f0u13: persistent link-up, promiscuous, no IPv4/IPv6.
+# NetworkManager keyfiles are root-owned and immutable; root can unlock them
+# with chattr -i when an intentional configuration change is required.
+setupnetworkinterfaces() {
+#sudo chattr -i /etc/NetworkManager/system-connections/<profile>.nmconnection
+##Apply your intended NetworkManager changes.
+#sudo chattr +i /etc/NetworkManager/system-connections/<profile>.nmconnection
+    run0 bash -s <<'NETWORK_EOF'
+set -Eeuo pipefail
 
-_terminal_msg normal "Connecting the enp1s0 device..."
-if run0 nmcli connection up "enp1s0"; then
-        _terminal_msg success "Device is connected"
-        return 0
-else
-        _terminal_msg error "Failed to connect"
+readonly IFACE_DHCP="enp1s0"
+readonly IFACE_MONITOR="enp0s20f0u13"
+readonly PROFILE_DHCP="secureblue-enp1s0-dhcp"
+readonly PROFILE_MONITOR="secureblue-enp0s20f0u13-promisc"
+readonly NM_DIR="/etc/NetworkManager/system-connections"
+readonly DISPATCHER_DIR="/etc/NetworkManager/dispatcher.d"
+readonly DISPATCHER="${DISPATCHER_DIR}/90-enp0s20f0u13-promisc"
+
+for bin in nmcli ip chattr lsattr find grep install; do
+    command -v "$bin" >/dev/null 2>&1 || {
+        printf 'ERROR: Required command not found: %s\n' "$bin" >&2
+        exit 127
+    }
+done
+
+for iface in "$IFACE_DHCP" "$IFACE_MONITOR"; do
+    [[ -e "/sys/class/net/${iface}" ]] || {
+        printf 'ERROR: Network interface %s does not exist.\n' "$iface" >&2
+        exit 1
+    }
+done
+
+install -d -o root -g root -m 0700 "$NM_DIR"
+install -d -o root -g root -m 0755 "$DISPATCHER_DIR"
+
+# Find the persistent keyfile for a NetworkManager connection UUID.
+find_profile_file() {
+    local uuid="$1" file
+    while IFS= read -r -d '' file; do
+        if grep -qFx -- "uuid=${uuid}" "$file"; then
+            printf '%s\n' "$file"
+            return 0
+        fi
+    done < <(find "$NM_DIR" -maxdepth 1 -type f -name '*.nmconnection' -print0)
+    return 1
+}
+
+# Create/update a profile, then protect its persistent keyfile from ordinary
+# NetworkManager GUI/nmcli modifications. chattr is deliberately required.
+configure_profile() {
+    local profile="$1" iface="$2" mode="$3"
+    local uuid="" keyfile=""
+    local -a profile_args=()
+
+    if nmcli -t -f NAME connection show | grep -Fx -- "$profile" >/dev/null; then
+        uuid="$(nmcli -g connection.uuid connection show "$profile")"
+        keyfile="$(find_profile_file "$uuid" || true)"
+        if [[ -n "$keyfile" ]]; then
+            chattr -i "$keyfile" 2>/dev/null || {
+                printf 'ERROR: Cannot unlock existing profile keyfile: %s\n' "$keyfile" >&2
+                return 1
+            }
+        fi
+    else
+        nmcli connection add type ethernet ifname "$iface" con-name "$profile" \
+            connection.autoconnect yes >/dev/null
+        uuid="$(nmcli -g connection.uuid connection show "$profile")"
+    fi
+
+    case "$mode" in
+        dhcp)
+            profile_args=(
+                connection.interface-name "$iface"
+                connection.autoconnect yes
+                connection.autoconnect-priority 2147483647
+                ipv4.method auto
+                ipv4.link-local disabled
+                ipv4.addresses "" ipv4.gateway "" ipv4.routes ""
+                ipv4.dns "" ipv4.dns-search ""
+                ipv4.ignore-auto-dns no ipv4.ignore-auto-routes no
+                ipv6.method auto
+                ipv6.addresses "" ipv6.gateway "" ipv6.routes ""
+                ipv6.dns "" ipv6.dns-search ""
+                ipv6.ignore-auto-dns no ipv6.ignore-auto-routes no
+            )
+            ;;
+        noip)
+            profile_args=(
+                connection.interface-name "$iface"
+                connection.autoconnect yes
+                connection.autoconnect-priority 2147483647
+                ipv4.method disabled ipv4.link-local disabled
+                ipv4.addresses "" ipv4.gateway "" ipv4.routes ""
+                ipv4.dns "" ipv4.dns-search ""
+                ipv6.method disabled ipv6.link-local disabled
+                ipv6.addresses "" ipv6.gateway "" ipv6.routes ""
+                ipv6.dns "" ipv6.dns-search ""
+            )
+            ;;
+        *)
+            printf 'ERROR: Invalid profile mode: %s\n' "$mode" >&2
+            [[ -z "$keyfile" ]] || chattr +i "$keyfile" 2>/dev/null || true
+            return 2
+            ;;
+    esac
+
+    if ! nmcli connection modify "$profile" "${profile_args[@]}"; then
+        # Never leave a pre-existing immutable profile unlocked after failure.
+        if [[ -z "$keyfile" ]]; then
+            uuid="$(nmcli -g connection.uuid connection show "$profile" 2>/dev/null || true)"
+            keyfile="$(find_profile_file "$uuid" || true)"
+        fi
+        [[ -z "$keyfile" ]] || chattr +i "$keyfile" 2>/dev/null || true
+        printf 'ERROR: Failed to configure NetworkManager profile %s.\n' "$profile" >&2
         return 1
-fi      
+    fi
+
+    uuid="$(nmcli -g connection.uuid connection show "$profile")"
+    keyfile="$(find_profile_file "$uuid" || true)"
+    [[ -n "$keyfile" && -f "$keyfile" ]] || {
+        printf 'ERROR: Could not locate persistent NetworkManager keyfile for %s.\n' "$profile" >&2
+        return 1
+    }
+
+    if ! chown root:root "$keyfile" ||
+       ! chmod 0600 "$keyfile" ||
+       ! chattr +i "$keyfile"; then
+        chattr +i "$keyfile" 2>/dev/null || true
+        printf 'ERROR: Failed to secure/lock NetworkManager profile: %s\n' "$keyfile" >&2
+        return 1
+    fi
+
+    if ! lsattr -d "$keyfile" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+        printf 'ERROR: Immutable attribute verification failed for %s.\n' "$keyfile" >&2
+        return 1
+    fi
+
+    printf 'LOCKED: %s -> %s (%s)\n' "$profile" "$iface" "$keyfile"
+}
+
+printf '\n==> Configuring %s for automatic IPv4/IPv6 addressing\n' "$IFACE_DHCP"
+configure_profile "$PROFILE_DHCP" "$IFACE_DHCP" dhcp
+
+printf '\n==> Configuring %s as an IP-less promiscuous interface\n' "$IFACE_MONITOR"
+configure_profile "$PROFILE_MONITOR" "$IFACE_MONITOR" noip
+
+# NetworkManager dispatcher reapplies link-layer settings every time the
+# monitoring interface becomes active, including after reboot/reconnect.
+dispatcher_tmp="$(mktemp "${DISPATCHER}.XXXXXX")"
+cat > "$dispatcher_tmp" <<'DISPATCH_EOF'
+#!/usr/bin/bash
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+readonly TARGET_IFACE="enp0s20f0u13"
+iface="${1:-}"
+action="${2:-}"
+
+[[ "$iface" == "$TARGET_IFACE" && "$action" == "up" ]] || exit 0
+[[ -e "/sys/class/net/${TARGET_IFACE}" ]] || exit 0
+
+# Ensure link is up and promiscuous mode is enabled.
+ip link set dev "$TARGET_IFACE" up promisc on
+
+# Disable IPv6 only on this interface; leave host-wide IPv6 untouched.
+ipv6_disable="/proc/sys/net/ipv6/conf/${TARGET_IFACE}/disable_ipv6"
+if [[ -w "$ipv6_disable" ]]; then
+    printf '1\n' > "$ipv6_disable"
+fi
+
+# Remove any addresses left by a previous profile or manual configuration.
+ip -4 address flush dev "$TARGET_IFACE" || true
+ip -6 address flush dev "$TARGET_IFACE" || true
+exit 0
+DISPATCH_EOF
+chown root:root "$dispatcher_tmp"
+chmod 0700 "$dispatcher_tmp"
+chattr -i "$DISPATCHER" 2>/dev/null || true
+mv -f -- "$dispatcher_tmp" "$DISPATCHER"
+chattr +i "$DISPATCHER"
+lsattr -d "$DISPATCHER" | awk '{print $1}' | grep -q 'i' || {
+    printf 'ERROR: Dispatcher immutable attribute verification failed.\n' >&2
+    exit 1
+}
+
+# Bring both profiles up now. Autoconnect and the dispatcher make the state
+# persistent across subsequent boots and NetworkManager reconnections.
+nmcli connection up "$PROFILE_DHCP" ifname "$IFACE_DHCP"
+nmcli connection up "$PROFILE_MONITOR" ifname "$IFACE_MONITOR"
+
+# Dispatcher execution is asynchronous; wait briefly for PROMISC to appear.
+for attempt in {1..10}; do
+    if ip -o link show dev "$IFACE_MONITOR" | grep -q 'PROMISC'; then
+        break
+    fi
+    sleep 1
+done
+
+printf '\n==> Verification\n'
+nmcli -f connection.interface-name,connection.autoconnect,connection.autoconnect-priority,ipv4.method,ipv6.method \
+    connection show "$PROFILE_DHCP"
+nmcli -f connection.interface-name,connection.autoconnect,connection.autoconnect-priority,ipv4.method,ipv6.method \
+    connection show "$PROFILE_MONITOR"
+
+ip -brief address show dev "$IFACE_DHCP"
+ip -o link show dev "$IFACE_MONITOR"
+ip -4 address show dev "$IFACE_MONITOR"
+ip -6 address show dev "$IFACE_MONITOR"
+
+ip -o link show dev "$IFACE_MONITOR" | grep -q 'PROMISC' || {
+    printf 'ERROR: Promiscuous mode is not active on %s.\n' "$IFACE_MONITOR" >&2
+    exit 1
+}
+ip -o link show dev "$IFACE_MONITOR" | grep -q '<[^>]*UP' || {
+    printf 'ERROR: %s is not administratively UP.\n' "$IFACE_MONITOR" >&2
+    exit 1
+}
+if ip -o -4 address show dev "$IFACE_MONITOR" | grep -q 'inet '; then
+    printf 'ERROR: IPv4 address remains configured on %s.\n' "$IFACE_MONITOR" >&2
+    exit 1
+fi
+if ip -o -6 address show dev "$IFACE_MONITOR" | grep -q 'inet6 '; then
+    printf 'ERROR: IPv6 address remains configured on %s.\n' "$IFACE_MONITOR" >&2
+    exit 1
+fi
+[[ ! -e "/proc/sys/net/ipv6/conf/${IFACE_MONITOR}/disable_ipv6" ]] ||
+    [[ "$(cat "/proc/sys/net/ipv6/conf/${IFACE_MONITOR}/disable_ipv6")" == "1" ]] || {
+        printf 'ERROR: IPv6 is not disabled on %s.\n' "$IFACE_MONITOR" >&2
+        exit 1
+    }
+
+printf '\nSUCCESS: Profiles are persistent and immutable; %s uses DHCP auto for IPv4/IPv6, and %s is UP with PROMISC and no IP configuration.\n' \
+    "$IFACE_DHCP" "$IFACE_MONITOR"
+printf 'To intentionally change a profile: sudo chattr -i /etc/NetworkManager/system-connections/<profile>.nmconnection\n'
+NETWORK_EOF
+}
+
+# LAN
+setupenp1s0device() {
+    _terminal_msg normal "Connecting the configured enp1s0 DHCP profile..."
+    if run0 nmcli connection up "secureblue-enp1s0-dhcp" ifname "enp1s0"; then
+        _terminal_msg success "enp1s0 is connected."
+        return 0
+    fi
+    _terminal_msg error "Failed to activate the enp1s0 DHCP profile."
+    return 1
 }
 
 # Promisc
-setupenp0device(){
-
-IFACE="enp0s20f0u10"
-CONN_NAME="monitor-${IFACE}"
-DISPATCHER_SCRIPT="/etc/NetworkManager/dispatcher.d/99-promisc-${IFACE}"
-
-if [[ $EUID -ne 0 ]]; then
-   _terminal_msg error "Error: Please run this script with sudo or as root."
-   exit 1
-fi
-
-_terminal_msg normal "[1/4] Configuring NetworkManager profile for ${IFACE} without IP..."
-# Remove existing auto-generated connection if present
-EXISTING_CONN=$(nmcli -t -f NAME,DEVICE connection show | grep ":${IFACE}$" | cut -d: -f1 || true)
-if [[ -n "$EXISTING_CONN" ]]; then
-    nmcli connection delete "$EXISTING_CONN" >/dev/null
-fi
-
-# Create a dedicated L2-only connection profile (no IPv4, no IPv6)
-nmcli connection add type ethernet \
-    ifname "$IFACE" \
-    con-name "$CONN_NAME" \
-    ipv4.method disabled \
-    ipv6.method ignore \
-    connection.autoconnect yes >/dev/null
-
-_terminal_msg normal "[2/4] Creating NetworkManager dispatcher script at ${DISPATCHER_SCRIPT}..."
-cat << EOF > "$DISPATCHER_SCRIPT"
-#!/bin/bash
-INTERFACE="\$1"
-STATUS="\$2"
-
-if [[ "\$INTERFACE" == "${IFACE}" && "\$STATUS" == "up" ]]; then
-    /usr/sbin/ip addr flush dev "\$INTERFACE"
-    /usr/sbin/ip link set dev "\$INTERFACE" promisc on
-fi
-EOF
-
-_terminal_msg normal "[3/4] Setting permissions and SELinux context..."
-chown root:root "$DISPATCHER_SCRIPT"
-chmod 755 "$DISPATCHER_SCRIPT"
-if command -v restorecon >/dev/null 2>&1; then
-    restorecon -v "$DISPATCHER_SCRIPT" >/dev/null
-fi
-
-_terminal_msg normal "[4/4] Bringing up ${IFACE} and verifying state..."
-nmcli connection up "$CONN_NAME" >/dev/null
-ip addr flush dev "$IFACE"
-ip link set dev "$IFACE" promisc on
-
-_terminal_lin normal
-ip addr show "$IFACE"
-_terminal_msg success "Done"
-}
-
+# setupenp0device() removed by request.
 # Github setup
 gitconfigbasics() {
     _terminal_msg normal "Setting up Github Globals"
@@ -4561,17 +4895,48 @@ export PATH
 export EDITOR=/usr/bin/vim
 export VISUAL=/usr/bin/vim
 export BASHRC_TEMPLATE=$HOME/workspace/ai-stack/projects/bash/bashrc_template
-export WORKSPACE=/var/home/kbongcawel/workspace
-export PROMPT_COMMAND='printf "\e[>4m\e[<u"; history -a; '"$PROMPT_COMMAND"
+export WORKSPACE="${WORKSPACE:-$HOME/workspace}"
 
 # Shell history behavior
-export HISTCONTROL=ignoreboth
-export HISTIGNORE="passwd:run0*:sudo*:*api_key*:*token*:*secret*:run0edit:workspace*:kses*:shazam*"
-export PROMPT_COMMAND='printf "\e[>4m\e[<u"; history -a; '"$PROMPT_COMMAND"
+# History is an audit aid, not a secret store. Leading-space commands are
+# omitted; duplicate consecutive entries are removed. Do not blanket-ignore
+# sudo/run0/workspace commands because they are operationally useful records.
+HISTCONTROL=ignoreboth:erasedups
+HISTIGNORE='&:exit:logout:clear:history'
+HISTSIZE=10000
+HISTFILESIZE=20000
+HISTTIMEFORMAT='%F %T '
+shopt -s histappend cmdhist
+export HISTCONTROL HISTIGNORE HISTSIZE HISTFILESIZE HISTTIMEFORMAT
+
+# Append the latest command and import entries written by other interactive shells.
+# Avoid duplicate history hooks and malformed trailing separators.
+
+if [[ $- == *i* ]]; then
+    _prompt_command="${PROMPT_COMMAND-}"
+
+    # Remove trailing whitespace and semicolons.
+    _prompt_command="${_prompt_command%"${_prompt_command##*[![:space:];]}"}"
+
+    # Add the history hook only if it is not already configured.
+    if [[ ! $_prompt_command =~ history[[:space:]]+-a[[:space:]]*\;[[:space:]]*history[[:space:]]+-n ]]; then
+        if [[ -n $_prompt_command ]]; then
+            PROMPT_COMMAND="${_prompt_command}; history -a; history -n"
+        else
+            PROMPT_COMMAND='history -a; history -n'
+        fi
+    else
+        PROMPT_COMMAND="$_prompt_command"
+    fi
+
+    unset _prompt_command
+fi
+
+export PROMPT_COMMAND
 
 # Automatically log out after 10 minutes of inactivity, unless already readonly.
-if [[ "${TMOUT@a}" != *r* ]]; then
-    export TMOUT=600
+if [[ $- == *i* && "${TMOUT@a}" != *r* ]]; then
+    TMOUT=600
     readonly TMOUT
 fi
 
@@ -4579,7 +4944,7 @@ fi
 #  ALIAS ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 
 # Aliases
-alias run0='run0 -i'
+# Preserve the platform-provided run0 command/function; do not alias it to itself.
 alias ls='ls -alt'
 alias tree='tree -L'
 alias run0ctl='run0 systemctl'
