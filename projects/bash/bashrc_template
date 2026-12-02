@@ -3638,7 +3638,7 @@ kimctl() {
 # sretoolbox
 sretoolbox() {
     local name="sredev"
-    local image="${SRE_TOOLBOX_IMAGE:-registry.fedoraproject.org/fedora-toolbox:45}"
+    local image="${SRE_TOOLBOX_IMAGE:-registry.fedoraproject.org/fedora-toolbox:44}"
     local enter_after=0 name_set=0
     local cache_dir setup_script log_file rc cmd
 
@@ -3646,7 +3646,7 @@ sretoolbox() {
         case "$1" in
             -h|--help)
                 cat <<'USAGE'
-Usage: sretoolboxcreate [container-name] [--image IMAGE] [--enter]
+Usage: sretoolbox [container-name] [--image IMAGE] [--enter]
 
 Creates (or reuses) a Fedora Toolbox container and provisions an SRE/DevOps toolchain.
 Default image: registry.fedoraproject.org/fedora-toolbox:44
@@ -3670,7 +3670,7 @@ USAGE
                 shift
                 break
                 ;;
-            -* )
+            -*)
                 printf 'Error: Unknown option: %s\n' "$1" >&2
                 return 2
                 ;;
@@ -3698,13 +3698,13 @@ USAGE
         fi
     done
 
-    cache_dir="$HOME/.cache/secureblue-oci"
+    cache_dir="$HOME/.cache/sredev"
     if ! mkdir -p -m 700 "$cache_dir"; then
         printf 'Error: Cannot create cache directory: %s\n' "$cache_dir" >&2
         return 1
     fi
 
-    setup_script=$(mktemp "$cache_dir/provision.XXXXXX.sh") || return 1
+    setup_script=$(mktemp "$cache_dir/sredev.XXXXXX.sh") || return 1
     log_file="$cache_dir/${name}-$(date +%Y%m%d-%H%M%S).log"
     chmod 600 "$setup_script" || {
         rm -f -- "$setup_script"
@@ -3712,6 +3712,7 @@ USAGE
     }
 
     cat > "$setup_script" <<'TOOLBOX_SETUP'
+set -euo pipefail
 
 if [[ ! -f /run/.containerenv ]]; then
     printf 'This provisioning script must run inside a Toolbox container.\n' >&2
@@ -3734,31 +3735,33 @@ command -v sudo >/dev/null 2>&1 || {
     exit 127
 }
 
-workdir=$(mktemp -d "${TMPDIR:-/tmp}/secureblue-oci.XXXXXX")
+workdir=$(mktemp -d "${TMPDIR:-/tmp}/sredev.tmp.XXXXXX")
 trap 'rm -rf -- "$workdir"' EXIT
+
+sredev_share="$HOME/.local/share/sredev"
+export PATH="$HOME/.local/bin:$PATH"
+install -d -m 0750 "$HOME/.local/bin" "$sredev_share"
 
 printf '\n==> Refreshing Fedora package metadata and upgrading installed packages\n'
 sudo dnf upgrade --refresh -y
 
-printf '\n==> Installing base Secureblue OCI packages\n'
+printf '\n==> Installing base packages\n'
 base_packages=(
     git git-lfs gh
     curl wget ca-certificates
     gnupg2 openssh-clients openssl
-    vim perl-Digest-SHA
+    vim
     python3 python3-pip python3-devel python3-virtualenv pipx uv
     perl perl-Digest-SHA
-    awscli2 azure-cli
+    awscli2
     ansible-core
-    lynis aide clamav clamav-freshclam
     jq yq ripgrep fd-find fzf tmux htop btop tree bat eza
-    bind-utils mtr traceroute nmap tcpdump socat iperf3 lsof strace sysstat
+    bind-utils mtr traceroute nmap tcpdump socat iperf3 lsof sysstat
     make gcc gcc-c++ cmake pkgconf-pkg-config
     unzip zip tar gzip xz less
     ShellCheck shfmt yamllint
-    helm k9s
-    buildah skopeo podman-compose
-    cosign
+    helm
+    skopeo podman-compose podman-remote
 )
 sudo dnf install -y --skip-unavailable "${base_packages[@]}"
 
@@ -3775,7 +3778,7 @@ gpgcheck=1
 gpgkey=https://aquasecurity.github.io/trivy-repo/rpm/public.key
 TRIVY_REPO
 sudo dnf makecache --refresh
-sudo dnf install -y terraform trivy
+sudo dnf install -y terraform trivy vault
 
 printf '\n==> Installing cloudflared (latest Cloudflare RPM release)\n'
 case "$(uname -m)" in
@@ -3798,11 +3801,10 @@ gcloud_archive="google-cloud-cli-linux-${gcloud_arch}.tar.gz"
 curl -fL --retry 3 --retry-delay 2 \
     "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/${gcloud_archive}" \
     -o "$workdir/$gcloud_archive"
-mkdir -p "$HOME/.local/share/sre-devops"
 tar -xzf "$workdir/$gcloud_archive" -C "$workdir"
 gcloud_source="$workdir/google-cloud-sdk"
-gcloud_target="$HOME/.local/share/sre-devops/google-cloud-sdk"
-gcloud_previous="$HOME/.local/share/sre-devops/google-cloud-sdk.previous"
+gcloud_target="$sredev_share/google-cloud-sdk"
+gcloud_previous="$sredev_share/google-cloud-sdk.previous"
 rm -rf -- "$gcloud_previous"
 if [[ -d "$gcloud_target" ]]; then
     mv "$gcloud_target" "$gcloud_previous"
@@ -3814,53 +3816,73 @@ if ! mv "$gcloud_source" "$gcloud_target"; then
 fi
 rm -rf -- "$gcloud_previous"
 "$gcloud_target/install.sh" --quiet --path-update=false --command-completion=false --usage-reporting=false
-gcloud components install gke-gcloud-auth-plugin --quiet
+"$gcloud_target/bin/gcloud" components install gke-gcloud-auth-plugin --quiet
 
-printf '\n==> Installing the current stable kubectl with SHA-256 verification\n'
+printf '\n==> Installing Azure CLI via uv\n'
+uv tool install --upgrade azure-cli
+
+printf '\n==> Installing stable kubectl, k9s, and cosign\n'
 case "$(uname -m)" in
-    x86_64) kubectl_arch='amd64' ;;
-    aarch64) kubectl_arch='arm64' ;;
-    *) printf 'Unsupported architecture for kubectl: %s\n' "$(uname -m)" >&2; exit 1 ;;
+    x86_64) bin_arch='amd64' ;;
+    aarch64) bin_arch='arm64' ;;
+    *) printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
 esac
+
 kubectl_version=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
 if [[ ! "$kubectl_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     printf 'Unexpected kubectl stable version value: %s\n' "$kubectl_version" >&2
     exit 1
 fi
-curl -fsSL "https://dl.k8s.io/release/${kubectl_version}/bin/linux/${kubectl_arch}/kubectl" \
+curl -fsSL "https://dl.k8s.io/release/${kubectl_version}/bin/linux/${bin_arch}/kubectl" \
     -o "$workdir/kubectl"
-curl -fsSL "https://dl.k8s.io/release/${kubectl_version}/bin/linux/${kubectl_arch}/kubectl.sha256" \
+curl -fsSL "https://dl.k8s.io/release/${kubectl_version}/bin/linux/${bin_arch}/kubectl.sha256" \
     -o "$workdir/kubectl.sha256"
 printf '%s  %s\n' "$(<"$workdir/kubectl.sha256")" "$workdir/kubectl" \
     | sha256sum --check --status || {
         printf 'kubectl checksum verification failed.\n' >&2
         exit 1
     }
-install -d -m 0755 "$HOME/.local/bin"
-install -m 0755 "$workdir/kubectl" "$HOME/.local/bin/kubectl"
+install -m 0750 "$workdir/kubectl" "$HOME/.local/bin/kubectl"
 
-printf '\n==> Installing NVM, current Node.js LTS, npm and AI CLIs\n'
-export NVM_DIR="$HOME/.local/share/sre-devops/nvm"
-mkdir -p "$NVM_DIR" "$HOME/.bashrc.d" "$HOME/.local/bin"
-if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh \
-        -o "$workdir/nvm-install.sh"
-    PROFILE=/dev/null NVM_DIR="$NVM_DIR" bash "$workdir/nvm-install.sh"
+# Cosign
+curl -fsSL "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-${bin_arch}" \
+    -o "$workdir/cosign"
+install -m 0750 "$workdir/cosign" "$HOME/.local/bin/cosign"
+
+# k9s
+k9s_arch=$([[ "$bin_arch" == "amd64" ]] && echo "amd64" || echo "arm64")
+curl -fsSL "https://github.com/derailed/k9s/releases/latest/download/k9s_Linux_${k9s_arch}.tar.gz" \
+    -o "$workdir/k9s.tar.gz"
+tar -xzf "$workdir/k9s.tar.gz" -C "$workdir" k9s
+install -m 0750 "$workdir/k9s" "$HOME/.local/bin/k9s"
+
+printf '\n==> Installing latest NVM, Node.js LTS, and npm\n'
+export NVM_DIR="$sredev_share/nvm"
+mkdir -p "$NVM_DIR"
+nvm_tag=$(curl -fsSL https://api.github.com/repos/nvm-sh/nvm/releases/latest | jq -r '.tag_name')
+if [[ ! "$nvm_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf 'Unexpected NVM release tag: %s\n' "$nvm_tag" >&2
+    exit 1
 fi
-# shellcheck disable=SC1090
+PROFILE=/dev/null curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_tag}/install.sh" | bash
+# shellcheck disable=SC1091
 . "$NVM_DIR/nvm.sh"
 nvm install --lts
 nvm alias default 'lts/*'
-nvm use --lts
-npm install --global cline @anthropic-ai/claude-code
+npm install -g npm@latest
 
-printf '\n==> Installing Devin CLI\n'
-curl -fsSL https://cli.devin.ai/install.sh -o "$workdir/devin-install.sh"
-bash "$workdir/devin-install.sh"
+printf '\n==> Installing AI CLIs (Devin, Codex, Kiro, Mistral Vibe, Herdr)\n'
+npm install -g @openai/codex
+curl -fsSL https://cli.devin.ai/install.sh | bash
+curl -fsSL https://cli.kiro.dev/install | bash || true
+uv tool install --upgrade mistral-vibe || true
+if ! command -v herdr >/dev/null 2>&1; then
+    printf 'Note: herdr not auto-installed (install manually or check PATH).\n'
+fi
 
 printf '\n==> Installing Python SRE/DevOps developer tools with pipx\n'
 for app in ansible-lint checkov pre-commit; do
-    if ! pipx runpip "$app" --version >/dev/null 2>&1; then
+    if ! pipx list --short | grep -qx "$app"; then
         pipx install "$app"
     else
         pipx upgrade "$app"
@@ -3868,13 +3890,14 @@ for app in ansible-lint checkov pre-commit; do
 done
 
 printf '\n==> Configuring Toolbox-only shell environment\n'
-cat > "$HOME/.bashrc.d/96-secureblue-oci.sh" <<'TOOLBOX_RC'
+mkdir -p "$HOME/.bashrc.d"
+cat > "$HOME/.bashrc.d/96-sredev.sh" <<'TOOLBOX_RC'
 # SRE/DevOps tools installed for Toolbox. Do not alter host-shell behavior.
 if [[ -f /run/.containerenv ]]; then
     export PATH="$HOME/.local/bin:$PATH"
-    export NVM_DIR="$HOME/.local/share/sre-devops/nvm"
+    export NVM_DIR="$HOME/.local/share/sredev/nvm"
     [[ ! -s "$NVM_DIR/nvm.sh" ]] || . "$NVM_DIR/nvm.sh"
-    gcloud_path="$HOME/.local/share/sre-devops/google-cloud-sdk/path.bash.inc"
+    gcloud_path="$HOME/.local/share/sredev/google-cloud-sdk/path.bash.inc"
     [[ ! -s "$gcloud_path" ]] || . "$gcloud_path"
 
     # WARP is a host networking service; forward CLI calls to the host.
@@ -3889,10 +3912,11 @@ if [[ -f /run/.containerenv ]]; then
     }
 fi
 TOOLBOX_RC
-chmod 0644 "$HOME/.bashrc.d/96-secureblue-oci.sh"
+chmod 0644 "$HOME/.bashrc.d/96-sredev.sh"
 
 printf '\n==> Provisioning completed. Installed command availability:\n'
-for tool in git gh aws az gcloud cloudflared terraform ansible kubectl helm k9s trivy lynis aide clamscan freshclam nvm node npm cline claude devin gke-gcloud-auth-plugin; do
+export PATH="$HOME/.local/bin:$sredev_share/google-cloud-sdk/bin:$PATH"
+for tool in git gh aws az gcloud cloudflared terraform vault ansible kubectl helm k9s cosign trivy nvm node npm devin codex kiro herdr gke-gcloud-auth-plugin; do
     if command -v "$tool" >/dev/null 2>&1; then
         printf '  [OK] %s -> %s\n' "$tool" "$(command -v "$tool")"
     else
@@ -3900,7 +3924,6 @@ for tool in git gh aws az gcloud cloudflared terraform ansible kubectl helm k9s 
     fi
 done
 printf '\nWARP: warp-cli is forwarded to the host if flatpak-spawn and the host WARP client are available.\n'
-printf 'Note: Lynis, AIDE and ClamAV installed here operate within the Toolbox context, not as host security agents.\n'
 TOOLBOX_SETUP
 
     if [[ ! -s "$setup_script" ]]; then
@@ -3934,6 +3957,11 @@ TOOLBOX_SETUP
             printf 'Error: Toolbox creation failed (exit code %d).\n' "$rc" >&2
             rm -f -- "$setup_script"
             return "$rc"
+        fi
+
+        # Clean up the insecure policy.json override that toolbox auto-creates on Secureblue
+        if [[ -f "$HOME/.config/containers/policy.json" ]]; then
+            rm -f -- "$HOME/.config/containers/policy.json"
         fi
     fi
 
@@ -3971,6 +3999,7 @@ TOOLBOX_SETUP
         return $?
     fi
 }
+
 
 # top 10 ps result
 pstop10(){
